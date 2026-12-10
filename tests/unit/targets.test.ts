@@ -55,3 +55,35 @@ test("nothing matching is reported as absent", async () => {
   const resolution = await resolveTarget(state, view, "zebra crossing", "click", undefined);
   assert.equal(resolution.decision, "absent");
 });
+
+test("single-digit targets match lexically and role words disambiguate exact names", async () => {
+  const spec = form("Status: ready", [
+    { role: "Button", name: "7", runtimeId: "42.70", actions: ["invoke"] },
+    { role: "Button", name: "8", runtimeId: "42.71", actions: ["invoke"] },
+    { role: "Text", name: "Apply", runtimeId: "42.72" },
+    { role: "Button", name: "Apply", runtimeId: "42.73", actions: ["invoke"] },
+    { role: "Edit", name: "", runtimeId: "42.74", actions: ["setValue"], focusable: true },
+    { role: "Button", name: "Log out", runtimeId: "42.75", actions: ["invoke"] },
+  ]);
+  const state = new WindowState(windowInfo());
+  state.update(snapshot(spec));
+  const view = buildView(state);
+
+  const digit = await resolveTarget(state, view, "the 7 button", "click", undefined);
+  assert.equal(digit.decision, "pick");
+  assert.equal(digit.candidate?.node.name, "7");
+
+  const disambiguated = await resolveTarget(state, view, "Apply button", "click", undefined);
+  assert.equal(disambiguated.decision, "pick");
+  assert.equal(disambiguated.method, "exact");
+  assert.equal(disambiguated.candidate?.node.role, "Button");
+
+  // Empty/blank target must not accidentally exact-match an unnamed Edit control.
+  const blank = await resolveTarget(state, view, "the  ", "set_value", undefined);
+  assert.notEqual(blank.decision, "pick");
+
+  // "logout" matches "Log out" without a false destructive mismatch.
+  const logout = await resolveTarget(state, view, "logout", "click", undefined);
+  assert.equal(logout.decision, "pick");
+  assert.equal(logout.candidate?.node.name, "Log out");
+});

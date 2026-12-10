@@ -1,6 +1,7 @@
 // End-to-end: a real MCP client drives the server over stdio against the WinForms
 // fixture (fixtures/windows/fixture.ps1). Windows only; needs `npm run build:native`.
-// Set OCU_E2E_JEV=1 to also exercise Jev (needs TYPESAFE_API_KEY or JEV_9000_ENV_FILE).
+// Set OCU_E2E_JEV=1 (TYPESAFE_API_KEY) or OCU_E2E_GEMINI=1 (GEMINI_API_KEY) to also
+// exercise decision-model targeting.
 
 import assert from "node:assert/strict";
 import { type ChildProcess, spawn } from "node:child_process";
@@ -16,6 +17,8 @@ const windows = process.platform === "win32";
 const title = `OCU E2E ${process.pid}`;
 const root = join(import.meta.dirname, "..", "..");
 const withJev = process.env.OCU_E2E_JEV === "1";
+const withGemini = process.env.OCU_E2E_GEMINI === "1";
+const withDecisions = withGemini || withJev;
 
 let fixture: ChildProcess | undefined;
 let client: Client;
@@ -40,7 +43,7 @@ before(async () => {
   writeFileSync(configFile, JSON.stringify({ approval: "prompt" }));
   const transport = new StdioClientTransport({
     command: process.execPath,
-    args: [join(root, "src", "cli.ts"), "mcp", ...(withJev ? ["--jev"] : [])],
+    args: [join(root, "src", "cli.ts"), "mcp", ...(withGemini ? ["--gemini"] : withJev ? ["--jev"] : [])],
     env: { ...process.env, OCU_CONFIG: configFile } as Record<string, string>,
     stderr: "inherit",
   });
@@ -133,9 +136,9 @@ test("vague targets do nothing and list candidates", { skip: !windows }, async (
   assert.match(vague.text, /Closest candidates/);
 });
 
-test("Jev resolves a paraphrased target", { skip: !windows || !withJev }, async () => {
+test("decision model resolves a paraphrased target", { skip: !windows || !withDecisions }, async () => {
   const found = await call("find_element", { app: title, description: "the button that keeps my progress without sending anything" });
-  assert.match(found.text, /by Jev/);
+  assert.match(found.text, withGemini ? /by Gemini/ : /by Jev/);
   assert.match(found.text, /Best match: element \d+/);
   assert.match(found.text.split("\n")[1] ?? "", /Save draft/);
   const guarded = await call("click", { app: title, target: "the button on the far right" });

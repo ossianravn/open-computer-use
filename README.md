@@ -11,11 +11,12 @@ or any MCP client** read
 and operate Windows and macOS desktop apps. It can open an app, read its window, click buttons,
 fill in forms and type, and it reports back only what changed. It speaks the same tool
 language as OpenAI's Codex Computer Use, but it is open source and works with any agent.
-With the optional **TypeSafe Jev** model, your agent can simply *describe* what to click.
+With the optional **Gemini Decisions API** (`gemini-decision-1`) or **TypeSafe Jev**
+model, your agent can simply *describe* what to click.
 
-**12 tools** · **Window reads in ~50 ms** · **Diffs, not dumps** · **Works out of the box** · **Optional Jev targeting**
+**12 tools** · **Window reads in ~50 ms** · **Diffs, not dumps** · **Works out of the box** · **Optional Gemini / Jev targeting**
 
-**Contents** · [See it work](#see-it-work) · [Install](#install) · [First steps](#first-steps) · [Jev targeting](#faster-targeting-with-jev-optional) · [Tools](#what-your-agent-can-do) · [Safety](#safety-and-privacy) · [Troubleshooting](#troubleshooting)
+**Contents** · [See it work](#see-it-work) · [Install](#install) · [First steps](#first-steps) · [Gemini / Jev targeting](#faster-targeting-with-gemini-decisions-api-or-jev-optional) · [Tools](#what-your-agent-can-do) · [Safety](#safety-and-privacy) · [Troubleshooting](#troubleshooting)
 
 ## See it work
 
@@ -352,42 +353,57 @@ time to stop it.
 > - `open-cu approval all` approves every app.
 > - `open-cu approval prompt` goes back to asking.
 
-## Faster targeting with Jev (optional)
+## Faster targeting with Gemini Decisions API or Jev (optional)
 
 Most of an agent's computer-use time goes into reading. To click "Save", it fetches the
-window's whole element tree, finds the right line, then acts. With
-[TypeSafe Jev](https://docs.typesafe.ai) turned on, the agent can pass
-`target: "the Save button"` and act in one call. Jev is a fast judgment model that
-returns a choice with probabilities in about 250–400 ms.
+window's whole element tree, finds the right line, then acts. With either Google's
+**Gemini Decisions API** (`gemini-decision-1`) or [TypeSafe Jev](https://docs.typesafe.ai)
+turned on, the agent can pass `target: "the Save button"` and act in one call. Both are
+fast zero-output judgment models that return calibrated probabilities in a few hundred
+milliseconds.
 
-- **It only acts on a clear match.** Jev is asked twice with the options in opposite
+- **It only acts on a clear match.** The model is asked twice with the options in opposite
   orders, plus whether the element exists at all. Anything uncertain returns a short
   list of candidates and changes nothing.
 - **It checks destructive picks.** When a description lands on *Delete*, *Send*, *Buy*
-  and the like without naming it, Jev decides whether the description really means
+  and the like without naming it, the model decides whether the description really means
   that ("wipe all the data" → *Delete all data*: yes; "the button on the far right":
-  no). Without Jev, the agent has to name it.
-- **It checks outcomes.** Add `expect: "a Save As dialog opens"` and Jev reports whether
-  the observed changes show it.
+  no). Without a model, the agent has to name it.
+- **It checks outcomes.** Add `expect: "a Save As dialog opens"` and the model reports
+  whether the observed changes show it.
 - **It handles any language.** English descriptions match a Danish Calculator, as shown
   above.
 
-**Set it up:** get a key at [console.typesafe.ai/keys](https://console.typesafe.ai/keys),
-then run this in your own terminal and paste the key at the hidden prompt:
+**Set up Gemini Decisions API:** get a key at [aistudio.google.com/apikey](https://aistudio.google.com/apikey),
+then run this in your terminal and paste the key at the hidden prompt:
+
+```sh
+open-cu gemini setup
+```
+
+It saves `GEMINI_API_KEY` to `~/.open-cu/gemini.env`, turns Gemini targeting on and makes
+a test request. You can also set `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) in your
+environment and run `open-cu gemini on` (or `OCU_GEMINI=1` / `--gemini`).
+
+**Or set up TypeSafe Jev:** get a key at [console.typesafe.ai/keys](https://console.typesafe.ai/keys),
+then run:
 
 ```sh
 open-cu jev setup
 ```
 
 It saves the key to `~/.open-cu/jev.env`, turns Jev on and makes a test request.
-**Ready when** it prints `Jev targeting: on, model … answered in … ms`. Start a new agent
+Already using the JEV 9000 plugin? Run `open-cu jev on --env-file <path to its config.env>`
+to reuse that key.
+
+**Ready when** setup prints `targeting: on, model … answered in … ms`. Start a new agent
 session to use it.
 
 **Privacy and cost:** element names and roles from the apps you use, plus the agent's
-target text, are sent to TypeSafe's API. Screenshots never are. A lookup costs a
-fraction of a cent. `open-cu jev off` turns it off; without Jev, targets are matched by
-name and nothing leaves your computer. Already using the JEV 9000 plugin? Run
-`open-cu jev on --env-file <path to its config.env>` to reuse that key.
+target text, are sent to your chosen provider (`generativelanguage.googleapis.com` or
+`api.typesafe.ai`). Screenshots never are. Both models produce zero output tokens, so a
+lookup costs a fraction of a cent. `open-cu gemini off` or `open-cu jev off` turns it
+off; without one, targets are matched by name and nothing leaves your computer.
 
 More detail in [docs/jev.md](docs/jev.md).
 
@@ -450,8 +466,8 @@ Edge work too, with links written inline: `see [Personal computer](#87).`
   mouse. Only timestamps are kept, never your keystrokes.
 - **The agent is told** to treat text on screen as data, not instructions. open-cu adds
   no rules of its own about what to do in an app; your agent's own judgment applies.
-- **Everything runs locally** except the optional Jev lookups. Settings live in
-  `~/.open-cu/config.json`; see [docs/configuration.md](docs/configuration.md).
+- **Everything runs locally** except the optional Gemini Decisions API or Jev lookups.
+  Settings live in `~/.open-cu/config.json`; see [docs/configuration.md](docs/configuration.md).
 
 ## How it works
 
@@ -483,7 +499,7 @@ element numbers, diffs and Jev.
 | `stopped_by_user` | Someone pressed Esc. Tell the agent when to continue. |
 | `user_active` | You kept typing or clicking for several seconds; open-cu waits for you first, then the agent retries. |
 | `target_ambiguous` | Several elements matched. The reply lists them; ask for one by number or describe it more precisely. |
-| `Jev targeting unavailable` | Run `open-cu jev status`; `open-cu jev setup` adds or replaces the key. |
+| `Gemini targeting unavailable` / `Jev targeting unavailable` | Run `open-cu gemini status` / `open-cu jev status`; `setup` adds or replaces the key. |
 | `unsupported_platform` | open-cu supports Windows 10/11 and macOS 14+. Linux has no helper yet. |
 | `accessibility_permission` / `screen_recording_permission` | Enable the named permission for the host app in macOS Privacy & Security, then restart the MCP session. |
 | `input_guard_unavailable` | Enable Accessibility and, if needed, Input Monitoring for the host app; actions require a working Esc guard. |
@@ -504,7 +520,7 @@ can show approval prompts.
 | npx config | Picks up new versions when npm's cache refreshes | Remove the server entry |
 | `open-cu` command | `npm install -g github:ossianravn/open-computer-use` | `npm uninstall -g @ossianravn/open-cu` |
 
-Removing the plugin leaves your settings and Jev key in `~/.open-cu`. Delete that
+Removing the plugin leaves your settings and API keys in `~/.open-cu`. Delete that
 folder to remove them too.
 
 ## Compatibility and status

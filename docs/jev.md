@@ -1,9 +1,10 @@
-# Jev targeting
+# Decision targeting (Gemini Decisions API & TypeSafe Jev)
 
 Most of an agent's computer-use time goes into reading. To click "Save", it fetches a
 tree that can run to thousands of tokens, finds the right line, and then makes another
-call. TypeSafe's [Jev](https://docs.typesafe.ai) is a "System One" model: it returns
-typed judgments with probabilities in a few hundred milliseconds. open-cu uses
+call. A zero-output judgment model — either Google's **Gemini Decisions API**
+(`gemini-decision-1`) or TypeSafe's [Jev](https://docs.typesafe.ai) — returns
+typed judgments with calibrated probabilities in a few hundred milliseconds. open-cu uses
 it to resolve a description to an element on the server side, so the agent can act in
 one call:
 
@@ -18,12 +19,12 @@ Changes (+ added, - removed, ~ changed):
 Expectation "the status says the draft was saved": likely met (Jev p=0.91, 214 ms).
 ```
 
-Jev is optional and off by default. Without it, `target` still works for clear name
-matches.
+Decision targeting is optional and off by default. Without it, `target` still works for
+clear name matches.
 
 ## Resolution pipeline
 
-`resolveTarget` in `src/jev.ts`:
+`resolveTarget` in `src/decisions.ts` (implemented by `src/gemini.ts` and `src/jev.ts`):
 
 1. **Candidates.** Lines of the current view that support the purpose:
    - click: invoke, toggle, select, expand, a default action, focusable elements, links,
@@ -37,12 +38,15 @@ matches.
    right"). Jev handles numbers poorly, so there are no coordinates.
 2. **Exact name.** If exactly one candidate's name equals the target (trailing role words
    such as "button" or "field" are ignored), it is used. No model call.
-3. **Jev**, if enabled and configured. The shortlist is every lexical hit plus the rest in
-   tree order, up to `maxCandidates` (120; the API allows 255). One request asks three
+3. **Decision model (Gemini or Jev)**, if enabled and configured. The shortlist is every
+   lexical hit plus the rest in tree order, up to `maxCandidates` (120; both APIs allow
+   255 options including `none`, so this is capped at 254). One request asks three
    questions over shared state:
    - `forward`: a Choice over the element ids in tree order, plus `none`;
-   - `reverse`: the same Choice with the ids reversed (jev-1.13 favours the first
-     option);
+   - `reverse`: the same Choice with the ids reversed (to guard against position bias;
+     for Gemini Decisions API, which sorts Choice keys alphabetically in UTF-8 byte order,
+     options are prefixed with zero-padded positions `c000_e12`, … so the two passes stay
+     in strict opposite orders);
    - `present`: a Noul, "Does `elements` contain the UI element that `target`
      describes?"
 
@@ -94,30 +98,56 @@ tuned on labelled traces from real use.
 
 ## Setup
 
+### Option A: Google Gemini Decisions API (`gemini-decision-1`)
+
+1. **Get a key** in Google AI Studio at <https://aistudio.google.com/apikey>.
+2. **Run setup** in your terminal:
+
+   ```sh
+   open-cu gemini setup
+   ```
+
+   This saves `GEMINI_API_KEY=...` to `~/.open-cu/gemini.env` (mode `0600`), enables
+   `gemini` in `~/.open-cu/config.json`, and runs a test check.
+
+   Alternatively, export `GEMINI_API_KEY` (or `GOOGLE_API_KEY`), or put it in a `.env`
+   file referenced by `gemini.envFile`, `OCU_GEMINI_ENV_FILE`, `OCU_ENV_FILE` or
+   `~/.open-cu/gemini.env`, and enable it with `open-cu gemini on`, `--gemini`,
+   `OCU_GEMINI=1`, `OCU_DECISIONS=gemini`, or `"gemini": {"enabled": true}` in
+   `~/.open-cu/config.json`.
+3. **Check it.** `open-cu doctor` (or `open-cu gemini status`) prints
+   `Targeting: Gemini ready (model gemini-decision-1)`.
+
+### Option B: TypeSafe Jev
+
 1. **Get a key** at <https://console.typesafe.ai/keys>.
-2. **Make it available.** Put it in `TYPESAFE_API_KEY`, or in a `.env` file referenced by
-   `jev.envFile`, `OCU_ENV_FILE` or `JEV_9000_ENV_FILE`. The JEV 9000 plugin's file works
-   as is.
-3. **Turn Jev on** with `--jev`, `OCU_JEV=1` or `"jev": {"enabled": true}`.
-4. **Check it.** `open-cu doctor --jev` prints `Jev: ready (model …)`.
+2. **Run setup** with `open-cu jev setup`, or put it in `TYPESAFE_API_KEY` or a `.env`
+   file referenced by `jev.envFile`, `OCU_ENV_FILE`, `JEV_9000_ENV_FILE` or
+   `~/.open-cu/jev.env`. The JEV 9000 plugin's file works as is.
+3. **Turn Jev on** with `open-cu jev on`, `--jev`, `OCU_JEV=1`, `OCU_DECISIONS=jev`, or
+   `"jev": {"enabled": true}`.
+4. **Check it.** `open-cu doctor --jev` prints `Targeting: Jev ready (model …)`.
 
-Settings, under `jev` in the config:
+Settings, under `gemini` or `jev` in `~/.open-cu/config.json`:
 
-| Setting | Default | Meaning |
+| Setting | Default (`gemini` / `jev`) | Meaning |
 |---|---|---|
-| `model` | `jev-latest` | Pin a version (e.g. `jev-1.13.0`) for stable behaviour. |
+| `model` | `gemini-decision-1` / `jev-latest` | Pin a model version for stable behaviour. |
 | `minConfidence` | 0.5 | Weaker of the two Choice confidences needed to act. |
 | `minPresence` | 0.5 | Probability that the element exists needed to act. |
-| `maxCandidates` | 120 | Options per Choice. |
-| `timeoutMs` | 4000 | Per request; one retry. |
+| `maxCandidates` | 120 | Options per Choice (capped at 254). |
+| `timeoutMs` | 5000 / 4000 | Per request; one retry on transient failures. |
 
 ## Privacy and cost
 
 - **What is sent:** the app and window name, the agent's target text and candidate
-  element lines (role, name, value, states, context) go to `api.typesafe.ai`.
+  element lines (role, name, value, states, context) go to either
+  `generativelanguage.googleapis.com` (Gemini) or `api.typesafe.ai` (Jev).
   Screenshots are never sent.
-- **When nothing is sent:** with Jev disabled, nothing leaves the machine. The exact-name
-  fast path also sends nothing.
-- **Cost:** about $0.04 per million input tokens, and output is free. A typical
-  resolution is 1–8k input tokens, a fraction of a cent.
-- **Logs:** SDK logging goes to stderr only, so it never mixes into the MCP stream.
+- **When nothing is sent:** with both providers disabled, nothing leaves the machine.
+  The exact-name fast path also sends nothing.
+- **Cost:** both APIs generate zero output tokens and bill only input tokens
+  (Gemini `gemini-decision-1`: \$0.10 / 1M input tokens with a free tier in AI Studio;
+  TypeSafe Jev: about \$0.04 / 1M input tokens). A typical resolution is 1–8k input
+  tokens, a fraction of a cent.
+- **Logs:** SDK and helper diagnostics go to stderr only, so they never mix into the MCP stream.

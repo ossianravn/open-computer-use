@@ -208,7 +208,7 @@ function mergeRun(children: StateNode[], start: number, parent: StateNode, depth
   }
   let position = start;
   while (position < end) {
-    const first = children[position]!;
+    let anchor: StateNode | undefined;
     let text = "";
     const inline: StateNode[] = [];
     while (position < end && text.length < MAX_MERGED_TEXT) {
@@ -217,6 +217,7 @@ function mergeRun(children: StateNode[], start: number, parent: StateNode, depth
         position++;
         continue;
       }
+      anchor ??= piece;
       if (piece.role === "Hyperlink") {
         inline.push(piece);
         text = joinText(text, `[${clean(piece.name, 120)}](#${piece.index})`);
@@ -225,8 +226,7 @@ function mergeRun(children: StateNode[], start: number, parent: StateNode, depth
       }
       position++;
     }
-    if (!text) continue;
-    const anchor = first;
+    if (!text || !anchor) continue;
     lines.push({ index: anchor.index, depth, text: `${anchor.index} text ${clean(text, MAX_MERGED_TEXT + 200)}`, node: anchor, ...(inline.length ? { inline } : {}) });
   }
   return end;
@@ -268,12 +268,16 @@ export function buildView(state: WindowState): View {
 
 export type RenderOptions = { maxLines: number; query?: string | undefined };
 
-/** Words of a query, lower-cased; short and filler words are ignored. */
+const SINGLE_MEANINGFUL = /^(\d|\p{Script=Han}|\p{Script=Hiragana}|\p{Script=Katakana}|\p{Script=Hangul})$/u;
+
+/** Words of a query, lower-cased; keeps digits and CJK characters, and falls back if all tokens are 1 char. */
 export function queryTerms(query: string): string[] {
-  return query
+  const tokens = query
     .toLowerCase()
     .split(/[^\p{L}\p{N}@._-]+/u)
-    .filter((term) => term.length >= 2);
+    .filter((term) => term.length > 0);
+  const meaningful = tokens.filter((term) => term.length >= 2 || SINGLE_MEANINGFUL.test(term));
+  return meaningful.length ? meaningful : tokens;
 }
 
 export function renderView(view: View, state: WindowState, options: RenderOptions): string {
@@ -318,20 +322,36 @@ export function renderView(view: View, state: WindowState, options: RenderOption
 
 export type ViewDiff = { added: string[]; removed: string[]; changed: string[] };
 
-/** A line without its focus marker; focus moves are reported once, separately. */
-function unfocused(text: string): string {
-  return text.replace(" (focused)", "").replace("(focused, ", "(");
+/** A line without its focus state marker; focus moves are reported once, separately. */
+function unfocused(text: string, focusedIndex: number | undefined, index: number): string {
+  if (focusedIndex !== index) return text;
+  const open = text.indexOf(" (focused");
+  if (open < 0) return text;
+  if (text.startsWith(" (focused)", open)) return text.slice(0, open) + text.slice(open + " (focused)".length);
+  if (text.startsWith(" (focused, ", open)) return text.slice(0, open + 2) + text.slice(open + " (focused, ".length);
+  return text;
+}
+
+function focusedIndexOf(view: View): number | undefined {
+  return view.lines.find((line) => line.node.focused)?.index;
 }
 
 export function diffViews(before: View, after: View): ViewDiff {
   const added: string[] = [];
   const changed: string[] = [];
+  const beforeFocused = focusedIndexOf(before);
+  const afterFocused = focusedIndexOf(after);
   for (const [index, text] of after.byIndex) {
     const previous = before.byIndex.get(index);
     if (previous === undefined) added.push(text);
-    else if (unfocused(previous) !== unfocused(text)) changed.push(text);
+    else if (previous !== text && unfocused(previous, beforeFocused, index) !== unfocused(text, afterFocused, index)) {
+      changed.push(text);
+    }
   }
-  const removed = [...before.byIndex].filter(([index]) => !after.byIndex.has(index)).map(([, text]) => text);
+  const removed: string[] = [];
+  for (const [index, text] of before.byIndex) {
+    if (!after.byIndex.has(index)) removed.push(text);
+  }
   return { added, removed, changed };
 }
 

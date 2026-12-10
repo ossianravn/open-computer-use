@@ -43,8 +43,8 @@ see every action and can stop you with Esc.
   elements (canvases, games, custom-drawn controls).
 - **Ambiguous targets do nothing.** If `target` returns candidates, pick one by
   `element_index` or describe it more precisely.
-- **`expect`.** When Jev is enabled, add `expect` ("a Save As dialog opens") to have the
-  outcome checked for you.
+- **`expect`.** When Gemini Decisions API or Jev targeting is enabled, add `expect`
+  ("a Save As dialog opens") to have the outcome checked for you.
 - **Dialogs** show up as `New window: <id> "<title>"`. Pass `window=<id>` to work in one.
   If a modal dialog blocks the main window, the tools switch to the dialog and say so.
 - **Keys** use xdotool names: `Return`, `Escape`, `Tab`, `ctrl+s`, `ctrl+shift+Tab`,

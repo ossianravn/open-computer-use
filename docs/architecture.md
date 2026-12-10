@@ -12,7 +12,10 @@
  │  state.ts     snapshot → stable element indices              │
  │  view.ts      tree → Codex-style lines, query, diff          │
  │  targets.ts   candidates + lexical scoring                   │
- │  jev.ts       optional TypeSafe Jev resolution/verification  │
+ │  decisions.ts provider-neutral resolution & verification     │
+ │  gemini.ts    optional Google Gemini Decisions API backend   │
+ │  jev.ts       optional TypeSafe Jev backend                  │
+ │  providers.ts select the active decision backend             │
  │  helper.ts    NDJSON client, restarts the helper on failure  │
  └───────────────────────────┬──────────────────────────────────┘
                              │ NDJSON over stdio
@@ -126,7 +129,7 @@ Every action follows the same steps:
    buttons) → toggle → invoke → expand/collapse → legacy default action → focus (text
    fields) → physical click at the clickable point.
 6. Wait `settleMs`, then report the delivery method, the diff, new windows of the app
-   (dialogs), focus changes and, with `expect` and Jev, a verdict.
+   (dialogs), focus changes and, with `expect` and a decision model (Gemini or Jev), a verdict.
 
 `perform_actions` runs steps against the already-approved window with a short settle
 between steps, and returns one diff against the state before the batch.

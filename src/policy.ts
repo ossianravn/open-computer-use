@@ -15,7 +15,11 @@ export type BlockReason = { code: "app_blocked"; message: string };
 export function blockReason(window: WindowInfo, config: Config): BlockReason | undefined {
   const exe = window.processName.toLowerCase();
   const bundleId = window.bundleId?.toLowerCase();
-  if (!config.blockedApps.some((name) => [exe, bundleId].includes(name.toLowerCase()))) return undefined;
+  const blocked = config.blockedApps.some((name) => {
+    const entry = name.trim().toLowerCase();
+    return entry.length > 0 && (entry === exe || (!!bundleId && entry === bundleId));
+  });
+  if (!blocked) return undefined;
   return {
     code: "app_blocked",
     message: `The user blocked ${window.processName || window.title} in their open-cu config ("blockedApps"). Ask the user to do this step themselves.`,
@@ -37,8 +41,8 @@ export type ApprovalDecision = "session" | "always" | "all" | "deny" | "dismisse
 /** Ask the user (via MCP elicitation) whether to allow an app. Undefined when the client cannot ask. */
 export type AskUser = (app: AppIdentity, window: WindowInfo) => Promise<ApprovalDecision | undefined>;
 
-/** Current approval settings from disk, so CLI changes apply without a restart. */
-export type ReloadApprovals = () => Pick<Config, "approval" | "approvedApps">;
+/** Current policy settings from disk, so CLI/config edits apply without a restart. */
+export type ReloadApprovals = () => Pick<Config, "approval" | "approvedApps"> & Partial<Pick<Config, "blockedApps">>;
 
 /**
  * Per-app approval. The default mode, "all", approves every app. In "prompt" and "allowlist" modes, approvals live in the user's config
@@ -72,6 +76,7 @@ export class Approvals {
         const fresh = this.reload();
         this.config.approval = fresh.approval;
         this.config.approvedApps = fresh.approvedApps;
+        if (fresh.blockedApps) this.config.blockedApps = fresh.blockedApps;
       } catch {
         // Keep the settings the server started with.
       }

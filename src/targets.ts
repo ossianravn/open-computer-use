@@ -83,37 +83,70 @@ function position(node: StateNode, state: WindowState): string {
   return vertical === "middle" && horizontal === "center" ? "center" : `${vertical} ${horizontal}`;
 }
 
-function context(node: StateNode, state: WindowState): string {
-  const title = clean(state.window.title);
-  return state
+function buildContext(
+  node: StateNode,
+  state: WindowState,
+  windowTitle: string,
+  cache: Map<number | null, string>,
+): string {
+  const cached = cache.get(node.parentIndex);
+  if (cached !== undefined) return cached;
+  const value = state
     .ancestors(node)
     // The window's own name (and browser panes repeating it) says nothing new.
-    .filter((ancestor) => clean(ancestor.name) && !title.startsWith(clean(ancestor.name)))
+    .filter((ancestor) => {
+      const name = clean(ancestor.name);
+      return name && !windowTitle.startsWith(name);
+    })
     .slice(0, 3)
     .map((ancestor) => `${roleLabel(ancestor)} ${clean(ancestor.name, 60)}`)
     .join(" › ");
+  cache.set(node.parentIndex, value);
+  return value;
 }
 
-function lexicalScore(target: string, candidate: Omit<Candidate, "lexical">): number {
-  const terms = queryTerms(target).filter((term) => !FILLER.has(term));
+type PreparedTarget = {
+  wanted: string;
+  compact: string;
+  terms: { term: string; roles?: string[]; boundary?: RegExp }[];
+};
+
+function prepareTarget(target: string): PreparedTarget {
+  const wanted = target.trim().toLowerCase();
+  const compact = wanted.replace(/\s+/g, "");
+  const terms = queryTerms(target)
+    .filter((term) => !FILLER.has(term))
+    .map((term) => {
+      const roles = ROLE_WORDS[term];
+      if (roles) return { term, roles };
+      const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      return { term, boundary: new RegExp(`(^|\\W)${escaped}`) };
+    });
+  return { wanted, compact, terms };
+}
+
+function lexicalScore(prepared: PreparedTarget, candidate: Omit<Candidate, "lexical">): number {
   const node = candidate.node;
   const name = clean(node.name).toLowerCase();
-  const wanted = target.trim().toLowerCase();
+  const value = node.value ? clean(node.value).toLowerCase() : "";
+  const automationId = node.automationId ? node.automationId.toLowerCase() : "";
+  const helpText = node.helpText ? node.helpText.toLowerCase() : "";
+  const contextLower = candidate.context ? candidate.context.toLowerCase() : "";
   let score = 0;
-  if (name && name === wanted) score += 8;
-  for (const term of terms) {
-    const roles = ROLE_WORDS[term];
+  if (name && name === prepared.wanted) score += 8;
+  else if (name && prepared.compact.length >= 4 && name.replace(/\s+/g, "") === prepared.compact) score += 6;
+  for (const { term, roles, boundary } of prepared.terms) {
     if (roles) {
       if (roles.includes(node.role)) score += 1.5;
       continue;
     }
     if (name === term) score += 4;
-    else if (new RegExp(`(^|\\W)${term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`).test(name)) score += 3;
+    else if (boundary && boundary.test(name)) score += 3;
     else if (name.includes(term)) score += 1.5;
-    if (clean(node.value).toLowerCase().includes(term)) score += 1;
-    if ((node.automationId ?? "").toLowerCase().includes(term)) score += 1.5;
-    if ((node.helpText ?? "").toLowerCase().includes(term)) score += 0.75;
-    if (candidate.context.toLowerCase().includes(term)) score += 0.5;
+    if (value && value.includes(term)) score += 1;
+    if (automationId && automationId.includes(term)) score += 1.5;
+    if (helpText && helpText.includes(term)) score += 0.75;
+    if (contextLower && contextLower.includes(term)) score += 0.5;
   }
   if (score > 0 && !node.enabled) score *= 0.6;
   if (score > 0 && node.offscreen) score *= 0.8;
@@ -123,11 +156,19 @@ function lexicalScore(target: string, candidate: Omit<Candidate, "lexical">): nu
 export function candidatesFor(state: WindowState, view: View, target: string, purpose: Purpose): Candidate[] {
   const seen = new Set<number>();
   const candidates: Candidate[] = [];
+  const prepared = prepareTarget(target);
+  const windowTitle = clean(state.window.title);
+  const contextCache = new Map<number | null, string>();
   const add = (node: StateNode, text: string) => {
     if (seen.has(node.index) || !wantsNode(node, purpose)) return;
     seen.add(node.index);
-    const base = { node, description: text.slice(text.indexOf(" ") + 1), context: context(node, state), position: position(node, state) };
-    candidates.push({ ...base, lexical: lexicalScore(target, base) });
+    const base = {
+      node,
+      description: text.slice(text.indexOf(" ") + 1),
+      context: buildContext(node, state, windowTitle, contextCache),
+      position: position(node, state),
+    };
+    candidates.push({ ...base, lexical: lexicalScore(prepared, base) });
   };
   for (const line of view.lines) {
     add(line.node, line.text);
@@ -149,7 +190,7 @@ export function lexicalPick(ranked: Candidate[]): Candidate | undefined {
   return best;
 }
 
-const DESTRUCTIVE = /\b(delete|remove|erase|discard|clear|reset|uninstall|format|send|submit|post|publish|pay|purchase|buy|order|checkout|confirm|transfer|sign out|log ?out|close account|unsubscribe)\b/i;
+const DESTRUCTIVE = /\b(delete|remove|erase|discard|clear|reset|uninstall|format|send|submit|post|publish|pay|purchase|buy|order|checkout|confirm|transfer|sign ?out|log ?out|close account|unsubscribe)\b/i;
 
 /**
  * An element whose name carries a destructive verb the target does not mention. The
@@ -158,7 +199,8 @@ const DESTRUCTIVE = /\b(delete|remove|erase|discard|clear|reset|uninstall|format
 export function destructiveMismatch(target: string, node: StateNode): string | undefined {
   const verb = clean(node.name).match(DESTRUCTIVE)?.[0];
   if (!verb) return undefined;
-  return new RegExp(`\\b${verb}`, "i").test(target) ? undefined : verb.toLowerCase();
+  const pattern = verb.replace(/\s+/g, " ?").replace(/^(sign|log)out$/i, "$1 ?out");
+  return new RegExp(`\\b${pattern}`, "i").test(target) ? undefined : verb.toLowerCase();
 }
 
 export function describeCandidate(candidate: Candidate): string {

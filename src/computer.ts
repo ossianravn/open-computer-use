@@ -3,9 +3,9 @@
 
 import { type Resolved, aliasExe, displayName, parseWindowId, resolveWindow } from "./apps.ts";
 import { readFileSync, statSync } from "node:fs";
-import { type Config, LAST_CLIENT_FILE, loadConfig } from "./config.ts";
+import { type Config, configPath, LAST_CLIENT_FILE, loadConfig } from "./config.ts";
+import { type DecisionClient, type Resolution, resolveTarget, verifyOutcome } from "./decisions.ts";
 import { ToolError, errorMessage } from "./errors.ts";
-import { type Jev, type Resolution, resolveTarget, verifyOutcome } from "./jev.ts";
 import type { Platform } from "./platform.ts";
 import { Approvals, type AskUser, appIdentity, assertNotBlocked, blockReason } from "./policy.ts";
 import type { ElementActionResult, HelperMethods, WindowInfo } from "./protocol.ts";
@@ -55,11 +55,14 @@ export type Step = {
   value?: string | undefined;
   text?: string | undefined;
   key?: string | undefined;
+  repeat?: number | undefined;
   direction?: Direction | undefined;
   pages?: number | undefined;
   name?: string | undefined;
   mouse_button?: MouseButton | undefined;
   click_count?: number | undefined;
+  modifiers?: string[] | undefined;
+  click_method?: "auto" | "accessibility" | "physical" | undefined;
   to_x?: number | undefined;
   to_y?: number | undefined;
   ms?: number | undefined;
@@ -78,30 +81,58 @@ const TEXT_ROLES = new Set(["Edit", "Document"]);
 export type ComputerOptions = {
   config: Config;
   platform: Platform;
-  jev?: Jev | undefined;
+  /** Active decision provider (Gemini Decisions API or TypeSafe Jev). */
+  decisions?: DecisionClient | undefined;
+  /** Backwards-compatible alias for `decisions`. */
+  jev?: DecisionClient | undefined;
   askUser?: AskUser | undefined;
   /** Persisted element identities, so indices survive across CLI invocations. */
   identities?: Map<number, IdentityMap> | undefined;
 };
 
+const MAX_RETAINED_WINDOWS = 32;
+
+function configMtime(): number | undefined {
+  try {
+    return statSync(configPath()).mtimeMs;
+  } catch {
+    return undefined;
+  }
+}
+
 export class Computer {
   readonly config: Config;
   readonly platform: Platform;
-  readonly jev: Jev | undefined;
+  readonly decisions: DecisionClient | undefined;
   readonly approvals: Approvals;
   private readonly states = new Map<number, WindowState>();
   private readonly views = new Map<number, View>();
   private readonly identities: Map<number, IdentityMap>;
   private screenshotCounter = 0;
+  private lastConfigMtime: number | undefined;
   /** The window a perform_actions call is working in, while it runs. */
-  private batch: WindowState | undefined;
+  private batch: { state: WindowState; skipRefresh: boolean; pending: boolean } | undefined;
 
   constructor(options: ComputerOptions) {
     this.config = options.config;
     this.platform = options.platform;
-    this.jev = options.jev;
+    this.decisions = options.decisions ?? options.jev;
+    this.lastConfigMtime = configMtime();
     this.approvals = new Approvals(options.config, options.askUser, () => loadConfig());
     this.identities = options.identities ?? new Map();
+  }
+
+  /** Pick up edits to blockedApps on disk without overwriting in-memory test configs. */
+  private syncPolicyFromDisk(): void {
+    const mtime = configMtime();
+    if (mtime === undefined || mtime === this.lastConfigMtime) return;
+    this.lastConfigMtime = mtime;
+    try {
+      const fresh = loadConfig();
+      this.config.blockedApps = fresh.blockedApps;
+    } catch {
+      // Keep the settings the server started with.
+    }
   }
 
   private get helper() {
@@ -124,8 +155,22 @@ export class Computer {
   }
 
   /** Resolve, police and approve the target window; snapshot it if it is new. */
-  private async open(args: AppArgs): Promise<{ state: WindowState; resolved: Resolved; all: WindowInfo[] }> {
+  private async open(
+    args: AppArgs,
+    options: { snapshot?: boolean } = {},
+  ): Promise<{ state: WindowState; resolved: Resolved; all: WindowInfo[] }> {
+    this.syncPolicyFromDisk();
     const { all, apps } = await this.windows();
+    if (this.states.size > MAX_RETAINED_WINDOWS) {
+      const live = new Set(all.map((w) => w.hwnd));
+      for (const hwnd of this.states.keys()) {
+        if (!live.has(hwnd)) {
+          this.states.delete(hwnd);
+          this.views.delete(hwnd);
+          this.identities.delete(hwnd);
+        }
+      }
+    }
     const resolved = resolveWindow(all, apps, args.app, parseWindowId(args.window));
     assertNotBlocked(resolved.window, this.config);
     await this.approvals.ensure(resolved.window);
@@ -141,7 +186,7 @@ export class Computer {
     }
     state.window = resolved.window;
     this.touch(state);
-    if (!state.root) await this.refresh(state);
+    if ((options.snapshot ?? true) && !state.root) await this.refresh(state);
     return { state, resolved, all };
   }
 
@@ -239,14 +284,18 @@ export class Computer {
   private async resolve(state: WindowState, target: string, purpose: Purpose): Promise<Resolution> {
     // Resolve against fresh state: the agent describes what is on screen now.
     if (Date.now() - state.takenAt > 1500) await this.refresh(state);
-    return resolveTarget(state, this.view(state), target, purpose, this.jev);
+    return resolveTarget(state, this.view(state), target, purpose, this.decisions);
+  }
+
+  private providerLabel(method: Resolution["method"]): string {
+    return method === "gemini" ? "Gemini" : "Jev";
   }
 
   private resolutionNote(target: string, resolution: Resolution): string {
     const picked = resolution.candidate!;
     const how =
-      resolution.method === "jev"
-        ? `Jev, confidence ${resolution.confidence?.toFixed(2)}, presence ${resolution.presence?.toFixed(2)}, ${resolution.ms} ms`
+      resolution.method === "jev" || resolution.method === "gemini"
+        ? `${this.providerLabel(resolution.method)}, confidence ${resolution.confidence?.toFixed(2)}, presence ${resolution.presence?.toFixed(2)}, ${resolution.ms} ms`
         : `${resolution.method === "exact" ? "exact name" : "lexical"} match, ${resolution.ms} ms`;
     return `Target "${target}" → ${renderLine(picked.node)} (${how}).${resolution.reason ? ` ${resolution.reason}` : ""}`;
   }
@@ -278,7 +327,7 @@ export class Computer {
   }
 
   /** Screen point for screenshot coordinates, corrected for window moves. */
-  private async toScreen(state: WindowState, x: number, y: number): Promise<{ x: number; y: number }> {
+  private async toScreen(state: WindowState, x: number, y: number, currentWindow?: WindowInfo): Promise<{ x: number; y: number }> {
     const shot = state.screenshot;
     if (!shot) {
       throw new ToolError(
@@ -289,7 +338,12 @@ export class Computer {
     if (x < 0 || y < 0 || x > shot.width || y > shot.height) {
       throw new ToolError("bad_coordinates", `(${x}, ${y}) is outside the ${shot.width}×${shot.height} screenshot.`);
     }
-    const current = (await this.helper.call("listWindows", { includeAll: true })).find((w) => w.hwnd === state.hwnd);
+    // Outside a batch, begin() just refreshed state.window via listWindows.
+    const current =
+      currentWindow ??
+      (this.batch
+        ? (await this.helper.call("listWindows", { includeAll: true })).find((w) => w.hwnd === state.hwnd)
+        : state.window);
     if (!current) throw new ToolError("window_gone", "The window has closed.");
     if (Math.abs(current.rect.width - shot.frame.width) > 4 || Math.abs(current.rect.height - shot.frame.height) > 4) {
       throw new ToolError("screenshot_stale", "The window was resized since the screenshot. Take a new screenshot first.");
@@ -297,16 +351,31 @@ export class Computer {
     return { x: Math.round(current.rect.x + x * shot.scale), y: Math.round(current.rect.y + y * shot.scale) };
   }
 
+  private async fetchElementInfo(state: WindowState, node: StateNode) {
+    const attempt = () =>
+      this.helper.call("elementInfo", {
+        hwnd: state.hwnd,
+        elementId: state.helperIds.get(node.index)!,
+        snapshotId: state.snapshotId,
+      });
+    try {
+      return await attempt();
+    } catch (error) {
+      if (!(error instanceof ToolError) || !["element_unavailable", "stale_snapshot", "no_snapshot"].includes(error.code)) throw error;
+      await this.refresh(state);
+      if (!state.byIndex.has(node.index)) {
+        throw new ToolError("element_gone", `Element ${node.index} no longer exists. The new state is available via get_app_state.`);
+      }
+      return attempt();
+    }
+  }
+
   private async centerOf(state: WindowState, node: StateNode): Promise<{ x: number; y: number }> {
-    let info = await this.helper.call("elementInfo", {
-      hwnd: state.hwnd,
-      elementId: state.helperIds.get(node.index)!,
-      snapshotId: state.snapshotId,
-    });
+    let info = await this.fetchElementInfo(state, node);
     if (info.node.offscreen && node.actions.includes("scrollIntoView")) {
       await this.elementCall(state, node, "scrollIntoView");
       await sleep(100);
-      info = await this.helper.call("elementInfo", { hwnd: state.hwnd, elementId: state.helperIds.get(node.index)! });
+      info = await this.fetchElementInfo(state, node);
     }
     if (info.clickablePoint) return info.clickablePoint;
     const { x, y, width, height } = info.node.rect;
@@ -329,7 +398,13 @@ export class Computer {
   ): Promise<ToolOutput> {
     const mode = args.return_state ?? "diff";
     if (this.batch) {
-      // Between batch steps: just let the UI catch up and re-read it for the next step.
+      this.batch.pending = pending;
+      if (this.batch.skipRefresh) {
+        // Either this is the last step (outer outcome() will settle and snapshot once)
+        // or the next step is a `wait` (which will refresh after sleeping).
+        return { text: summary.join(" ") };
+      }
+      // Between batch steps: let the UI catch up and re-read it for the next step.
       await sleep(Math.min(this.config.settleMs, 120) + (pending ? 300 : 0));
       await this.refresh(state);
       return { text: summary.join(" ") };
@@ -339,6 +414,8 @@ export class Computer {
     const { all } = await this.windows();
     if (!all.some((w) => w.hwnd === state.hwnd)) {
       this.states.delete(state.hwnd);
+      this.views.delete(state.hwnd);
+      this.identities.delete(state.hwnd);
       lines.push("The window closed.");
       const remaining = all.filter((w) => w.pid === state.window.pid && w.title);
       if (remaining.length) lines.push(`Other windows of this app: ${remaining.map((w) => `${w.hwnd} "${clean(w.title, 60)}"`).join(", ")}.`);
@@ -347,6 +424,13 @@ export class Computer {
     const known = new Set(beforeWindows.map((w) => w.hwnd));
     const opened = all.filter((w) => !known.has(w.hwnd) && w.pid === state.window.pid && w.title);
     const windowNotes = opened.map((w) => `New window: ${w.hwnd} "${clean(w.title, 80)}"${w.owner ? " (dialog)" : ""}. Pass window=${w.hwnd} to work in it.`);
+
+    if (mode === "none" && !args.expect?.trim()) {
+      // Caller does not need the updated tree; mark cached state stale so the next call refreshes.
+      state.takenAt = 0;
+      lines.push(...windowNotes);
+      return { text: lines.join("\n") };
+    }
 
     const after = await this.refresh(state);
     const diff = diffViews(before, after);
@@ -362,22 +446,24 @@ export class Computer {
   }
 
   private async check(state: WindowState, action: string, expected: string, diff: ReturnType<typeof diffViews>, after: View, windows: string[]): Promise<string> {
-    if (!this.jev?.get()) return `Expectation "${expected}" not checked: ${this.jev?.status().reason ?? "Jev is off"}. Read the changes above.`;
+    if (!this.decisions?.isReady()) {
+      return `Expectation "${expected}" not checked: ${this.decisions?.status().reason ?? "no decision model is enabled (run `open-cu gemini setup` or `open-cu jev setup`)"}. Read the changes above.`;
+    }
     try {
-      const verdict = await verifyOutcome(this.jev, state, action, expected, diff, after.focusedLine, windows);
+      const verdict = await verifyOutcome(this.decisions, state, action, expected, diff, after.focusedLine, windows);
       const p = verdict.probability;
       const label = p >= 0.75 ? "likely met" : p <= 0.25 ? "likely NOT met" : "unclear";
-      return `Expectation "${expected}": ${label} (Jev p=${p.toFixed(2)}, ${verdict.ms} ms).`;
+      return `Expectation "${expected}": ${label} (${verdict.label} p=${p.toFixed(2)}, ${verdict.ms} ms).`;
     } catch (error) {
-      return `Expectation "${expected}" not checked: Jev failed (${errorMessage(error).split("\n")[0]}).`;
+      return `Expectation "${expected}" not checked: ${this.decisions.label} failed (${errorMessage(error).split("\n")[0]}).`;
     }
   }
 
   private async begin(args: AppArgs): Promise<{ state: WindowState; before: View; beforeWindows: WindowInfo[]; note?: string }> {
     // Inside perform_actions the window is already resolved, approved and fresh.
     if (this.batch) {
-      this.touch(this.batch);
-      return { state: this.batch, before: this.view(this.batch), beforeWindows: [] };
+      this.touch(this.batch.state);
+      return { state: this.batch.state, before: this.view(this.batch.state), beforeWindows: [] };
     }
     const { state, resolved, all } = await this.open(args);
     // Act on what is there now: re-read when the last observation is not fresh.
@@ -444,10 +530,14 @@ export class Computer {
     };
     assertNotBlocked(fake, this.config);
     const before = new Set((await this.helper.call("listWindows", { includeAll: true })).map((w) => w.hwnd));
-    const launched = await this.platform.launch(loose[0] ?? { program: name });
+    const fallbackProgram = isPath ? name : (alias ?? name);
+    const launched = await this.platform.launch(loose[0] ?? { program: fallbackProgram });
 
-    for (let waited = 0; waited < 15_000; waited += 250) {
-      await sleep(250);
+    let waited = 0;
+    for (let attempt = 0; waited < 15_000; attempt++) {
+      const delay = attempt < 4 ? 100 : 250;
+      await sleep(delay);
+      waited += delay;
       const fresh = (await this.helper.call("listWindows", {})).filter((w) => launched ? w.pid === launched.pid : !before.has(w.hwnd));
       const window = fresh.find((w) => blockReason(w, this.config) === undefined) ?? fresh[0];
       if (window) {
@@ -461,7 +551,7 @@ export class Computer {
   }
 
   async getAppState(args: StateArgs): Promise<ToolOutput> {
-    const { state, resolved } = await this.open(args);
+    const { state, resolved } = await this.open(args, { snapshot: false });
     if (state.window.minimized) {
       await this.helper.call("activateWindow", { hwnd: state.hwnd });
       await sleep(250);
@@ -487,9 +577,9 @@ export class Computer {
         lines.push(`Screenshot unavailable: ${errorMessage(error)}`);
       }
     }
-    if (this.jev?.settings.enabled) {
-      const status = this.jev.status();
-      if (!status.ready) lines.push(`Jev targeting unavailable: ${status.reason}`);
+    if (this.decisions?.settings.enabled) {
+      const status = this.decisions.status();
+      if (!status.ready) lines.push(`${status.label} targeting unavailable: ${status.reason}`);
     }
     return { text: lines.join("\n"), images };
   }
@@ -499,8 +589,8 @@ export class Computer {
     const resolution = await this.resolve(state, args.description, args.purpose ?? "find");
     const limit = Math.min(Math.max(args.limit ?? 5, 1), 20);
     const how =
-      resolution.method === "jev"
-        ? `Jev (${resolution.ms} ms, presence ${resolution.presence?.toFixed(2)}${resolution.agree === false ? ", orders disagreed" : ""})`
+      resolution.method === "jev" || resolution.method === "gemini"
+        ? `${this.providerLabel(resolution.method)} (${resolution.ms} ms, presence ${resolution.presence?.toFixed(2)}${resolution.agree === false ? ", orders disagreed" : ""})`
         : `${resolution.method === "exact" ? "exact name" : "lexical"} match (${resolution.ms} ms)`;
     const lines = [`Matches for "${args.description}" by ${how}:`];
     // Jev spreads almost all probability over real matches; drop the near-zero tail.
@@ -575,11 +665,16 @@ export class Computer {
   async setValue(args: SetValueArgs): Promise<ToolOutput> {
     const { state, before, beforeWindows, note } = await this.begin(args);
     const summary: string[] = note ? [note] : [];
+    let pending = false;
     const { node, note: resolved } = await this.pick(state, args, "set_value");
     if (resolved) summary.push(resolved);
     if (node.actions.includes("setValue")) {
       const result = await this.elementCall(state, node, "setValue", { value: args.value });
-      summary.push(`Set ${node.index} ${clean(node.name) || node.role} to ${JSON.stringify(clean(args.value, 120))}.`);
+      pending = !!result.pending;
+      summary.push(
+        `Set ${node.index} ${clean(node.name) || node.role} to ${JSON.stringify(clean(args.value, 120))}` +
+          `${pending ? " (the app is still handling it)" : ""}.`,
+      );
       if (typeof result.value === "string" && result.value.trim() !== args.value.trim()) {
         summary.push(`Warning: the element now reads ${JSON.stringify(clean(result.value, 120))}, not the requested value.`);
       }
@@ -593,7 +688,7 @@ export class Computer {
     } else {
       throw new ToolError("not_settable", `Element ${node.index} (${node.role}) cannot hold a value. Use click or type_text.`);
     }
-    return this.outcome(state, before, beforeWindows, summary, args);
+    return this.outcome(state, before, beforeWindows, summary, args, pending);
   }
 
   /** Pick an option of a combo box or list by its visible name. */
@@ -689,8 +784,12 @@ export class Computer {
 
   async drag(args: DragArgs): Promise<ToolOutput> {
     const { state, before, beforeWindows, note } = await this.begin(args);
-    const from = await this.toScreen(state, args.from_x, args.from_y);
-    const to = await this.toScreen(state, args.to_x, args.to_y);
+    const current = this.batch
+      ? (await this.helper.call("listWindows", { includeAll: true })).find((w) => w.hwnd === state.hwnd)
+      : state.window;
+    if (!current) throw new ToolError("window_gone", "The window has closed.");
+    const from = await this.toScreen(state, args.from_x, args.from_y, current);
+    const to = await this.toScreen(state, args.to_x, args.to_y, current);
     await this.input("drag", { from, to, hwnd: state.hwnd });
     const summary = [...(note ? [note] : []), `Dragged from (${args.from_x}, ${args.from_y}) to (${args.to_x}, ${args.to_y}).`];
     return this.outcome(state, before, beforeWindows, summary, args);
@@ -699,6 +798,7 @@ export class Computer {
   async secondaryAction(args: SecondaryArgs): Promise<ToolOutput> {
     const { state, before, beforeWindows, note } = await this.begin(args);
     const summary: string[] = note ? [note] : [];
+    let pending = false;
     const { node, note: resolved } = await this.pick(state, args, "secondary");
     if (resolved) summary.push(resolved);
     const name = args.action.trim().toLowerCase().replace(/[\s_-]+/g, " ");
@@ -743,9 +843,10 @@ export class Computer {
         );
       }
       const result = await this.elementCall(state, node, action);
-      summary.push(`Performed ${args.action} on ${label}${result.pending ? " (the app is still handling it)" : ""}.`);
+      pending = !!result.pending;
+      summary.push(`Performed ${args.action} on ${label}${pending ? " (the app is still handling it)" : ""}.`);
     }
-    return this.outcome(state, before, beforeWindows, summary, args);
+    return this.outcome(state, before, beforeWindows, summary, args, pending);
   }
 
   /** Run several steps against one window and report once at the end. */
@@ -755,16 +856,31 @@ export class Computer {
     const summary: string[] = note ? [note] : [];
     const quiet: OutcomeArgs = { return_state: "none" };
     const scope = { app: args.app, window: state.hwnd };
-    this.batch = state;
+    let lastPending = false;
+    this.batch = { state, skipRefresh: false, pending: false };
     try {
       for (const [position, step] of args.actions.entries()) {
+        const nextStep = args.actions[position + 1];
+        const isLast = !nextStep;
+        this.batch.skipRefresh = isLast || nextStep.action === "wait";
+        this.batch.pending = false;
         const label = `Step ${position + 1} (${step.action})`;
         try {
           const element = { element_index: step.element_index, target: step.target };
           let result: ToolOutput;
           switch (step.action) {
             case "click":
-              result = await this.click({ ...scope, ...element, ...quiet, x: step.x, y: step.y, mouse_button: step.mouse_button, click_count: step.click_count });
+              result = await this.click({
+                ...scope,
+                ...element,
+                ...quiet,
+                x: step.x,
+                y: step.y,
+                mouse_button: step.mouse_button,
+                click_count: step.click_count,
+                modifiers: step.modifiers,
+                click_method: step.click_method,
+              });
               break;
             case "set_value":
               result = await this.setValue({ ...scope, ...element, ...quiet, value: step.value ?? step.text ?? "" });
@@ -774,7 +890,7 @@ export class Computer {
               break;
             case "press_key":
               if (!step.key) throw new ToolError("bad_params", "press_key needs `key`.");
-              result = await this.pressKey({ ...scope, ...quiet, key: step.key });
+              result = await this.pressKey({ ...scope, ...quiet, key: step.key, repeat: step.repeat });
               break;
             case "scroll":
               result = await this.scroll({ ...scope, ...element, ...quiet, direction: step.direction ?? "down", pages: step.pages, x: step.x, y: step.y });
@@ -785,11 +901,15 @@ export class Computer {
             case "drag":
               result = await this.drag({ ...scope, ...quiet, from_x: step.x ?? 0, from_y: step.y ?? 0, to_x: step.to_x ?? 0, to_y: step.to_y ?? 0 });
               break;
-            case "wait":
-              await sleep(Math.min(Math.max(step.ms ?? 500, 0), 10_000));
-              result = { text: `Waited ${step.ms ?? 500} ms.` };
+            case "wait": {
+              const ms = Math.min(Math.max(step.ms ?? 500, 0), 10_000);
+              await sleep(ms);
+              if (!isLast && nextStep?.action !== "wait") await this.refresh(state);
+              result = { text: `Waited ${ms} ms.` };
               break;
+            }
           }
+          lastPending = this.batch.pending;
           summary.push(`${label}: ${result.text.replace(/\n+/g, " ")}`);
         } catch (error) {
           summary.push(`${label} failed: ${errorMessage(error)}`);
@@ -802,7 +922,7 @@ export class Computer {
     } finally {
       this.batch = undefined;
     }
-    return this.outcome(state, before, beforeWindows, summary, args);
+    return this.outcome(state, before, beforeWindows, summary, args, lastPending);
   }
 
   async doctor(): Promise<ToolOutput> {
@@ -822,8 +942,19 @@ export class Computer {
       `Overlay: ${this.config.overlay ? `on (blue screen-edge glow while the agent works; hides after ${this.config.overlayIdleMs / 1000} s idle)` : "off"}`,
     );
     lines.push(`Approval mode: ${this.config.approval}; approved apps: ${this.config.approvedApps.join(", ") || "none"}`);
-    const status = this.jev?.status();
-    lines.push(`Jev: ${status ? (status.ready ? `ready (model ${status.model})` : status.reason) : "off"}`);
+    const status = this.decisions?.status();
+    lines.push(
+      `Targeting: ${
+        status
+          ? status.ready
+            ? `${status.label} ready (model ${status.model})`
+            : `${status.label} unavailable (${status.reason})`
+          : "off (name matching only; run `open-cu gemini setup` or `open-cu jev setup` to enable)"
+      }`,
+    );
+    if (this.config.gemini.enabled && this.config.jev.enabled) {
+      lines.push("Note: both gemini.enabled and jev.enabled are true in config.json; disable one for unambiguous selection.");
+    }
     const windows = ping.permissions?.accessibility === false ? [] : await this.helper.call("listWindows", {});
     lines.push(`Visible app windows: ${windows.length}`);
     try {

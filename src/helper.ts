@@ -30,11 +30,16 @@ export class HelperClient {
 
   private start(): ChildProcessWithoutNullStreams {
     const child = spawn(this.executable, [], { stdio: ["pipe", "pipe", "pipe"], env: this.env, windowsHide: true });
-    child.on("error", (error) => this.failAll(new ToolError("helper_failed", `The platform helper failed to start: ${error.message}`)));
+    child.on("error", (error) => {
+      if (this.child === child) this.child = undefined;
+      this.failAll(new ToolError("helper_failed", `The platform helper failed to start: ${error.message}`));
+    });
     child.on("exit", (code) => {
       if (this.child === child) this.child = undefined;
       this.failAll(new ToolError("helper_exited", `The platform helper exited (code ${code ?? "unknown"}). Retry the call.`));
     });
+    // Prevent unhandled EPIPE errors if the helper exits mid-write; exit handler rejects pending calls.
+    child.stdin.on("error", () => undefined);
     child.stderr.on("data", (chunk: Buffer) => process.stderr.write(`[ocu-helper] ${chunk}`));
     createInterface({ input: child.stdout }).on("line", (line) => this.receive(line));
     this.child = child;
@@ -76,7 +81,8 @@ export class HelperClient {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        // The helper is probably blocked inside an unresponsive app; restart it.
+        // The helper is probably blocked inside an unresponsive app; detach and restart it.
+        if (this.child === child) this.child = undefined;
         child.kill();
         reject(new ToolError("helper_timeout", `The platform helper did not answer ${method} within ${timeoutMs} ms. The target app may be hung.`));
       }, timeoutMs);
@@ -86,8 +92,10 @@ export class HelperClient {
   }
 
   close(): void {
-    this.child?.stdin.end();
-    this.child?.kill();
+    const child = this.child;
     this.child = undefined;
+    this.failAll(new ToolError("helper_closed", "The platform helper connection was closed."));
+    child?.stdin.end();
+    child?.kill();
   }
 }

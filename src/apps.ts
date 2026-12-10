@@ -69,8 +69,10 @@ export function matchScore(window: WindowInfo, query: string): number {
   if (process === q || stripExe(process) === stripExe(q)) return 100;
   if (window.exePath && window.exePath.toLowerCase() === q) return 100;
   if (title === q) return 90;
-  const words = new RegExp(`(^|[^\\p{L}\\p{N}])${q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}($|[^\\p{L}\\p{N}])`, "u");
-  if (words.test(title)) return 70;
+  if (title.includes(q)) {
+    const words = new RegExp(`(^|[^\\p{L}\\p{N}])${q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}($|[^\\p{L}\\p{N}])`, "u");
+    if (words.test(title)) return 70;
+  }
   if (stripExe(process).includes(stripExe(q))) return 50;
   if (title.includes(q)) return 40;
   return 0;

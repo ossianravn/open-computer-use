@@ -74,3 +74,24 @@ test("long views are cut with an explicit marker", () => {
   const text = renderView(buildView(state), state, { maxLines: 10 });
   assert.match(text, /… 21 more lines not shown/);
 });
+
+test("single-digit queries match and literal (focused) in text is preserved in diffs", () => {
+  const spec = form("Status: ready", [
+    { role: "Button", name: "7", runtimeId: "42.70", actions: ["invoke"] },
+    { role: "Text", name: "Note (focused)", runtimeId: "42.71" },
+  ]);
+  const state = new WindowState(windowInfo());
+  state.update(snapshot(spec));
+  const before = buildView(state);
+  const queried = renderView(before, state, { maxLines: 100, query: "7" });
+  assert.match(queried, /button 7/);
+
+  // Changing a text node's literal "(focused)" text must still register as a change.
+  const updated = form("Status: ready", [
+    { role: "Button", name: "7", runtimeId: "42.70", actions: ["invoke"] },
+    { role: "Text", name: "Note", runtimeId: "42.71" },
+  ]);
+  state.update(snapshot(updated, 2));
+  const after = buildView(state);
+  assert.equal(diffViews(before, after).changed.length, 1);
+});

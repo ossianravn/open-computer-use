@@ -1,13 +1,15 @@
 #!/usr/bin/env node
 // open-cu: MCP server and command line.
 //
-//   open-cu mcp [--jev]                 run the MCP server on stdio
-//   open-cu doctor [--jev]              check the helper, guard, approvals and Jev
+//   open-cu mcp [--jev|--gemini]        run the MCP server on stdio
+//   open-cu doctor [--jev|--gemini]     check the helper, guard, approvals and targeting
 //   open-cu apps [--installed]          list running (and installed) apps
 //   open-cu state <app> [--window id] [--query words] [--screenshot file.jpg] [--offscreen]
-//   open-cu find <app> <description…> [--jev]
-//   open-cu call <tool> '<json args>' [--jev]   run any MCP tool once
-//   open-cu approve <app.exe> | revoke <app.exe> | approval [prompt|allowlist|all] | config
+//   open-cu find <app> <description…> [--limit n] [--jev|--gemini]
+//   open-cu call <tool> '<json args>' [--jev|--gemini]   run any MCP tool once
+//   open-cu approve <app> | revoke <app> | approval [prompt|allowlist|all] | config
+//   open-cu gemini setup | on | off | status
+//   open-cu jev setup | on | off | status
 //
 // Element indices survive between CLI calls: identities are kept in a temp file.
 
@@ -24,11 +26,15 @@ import {
   parseApprovalMode,
   setApprovalMode,
   updateApprovedApps,
+  updateGeminiSettings,
   updateJevSettings,
 } from "./config.ts";
+import type { DecisionClient } from "./decisions.ts";
 import { ToolError, errorMessage } from "./errors.ts";
+import { GeminiDecisions } from "./gemini.ts";
 import { Jev } from "./jev.ts";
 import { createPlatform } from "./platform.ts";
+import { createDecisionClient } from "./providers.ts";
 import { runStdioServer, VERSION } from "./server.ts";
 import { IdentityMap } from "./state.ts";
 
@@ -43,7 +49,7 @@ function parseArgs(argv: string[]): Flags {
       const [name, inline] = arg.slice(2).split("=", 2) as [string, string | undefined];
       const next = argv[i + 1];
       if (inline !== undefined) options.set(name, inline);
-      else if (["window", "query", "screenshot", "limit", "env-file"].includes(name) && next !== undefined) {
+      else if (["window", "query", "screenshot", "limit", "env-file", "model"].includes(name) && next !== undefined) {
         options.set(name, next);
         i++;
       } else options.set(name, true);
@@ -64,6 +70,7 @@ function loadIdentities(): Map<number, IdentityMap> {
 }
 
 async function saveIdentities(computer: Computer): Promise<void> {
+  if (computer.identityMaps.size === 0) return;
   const live = new Set((await computer.platform.helper.call("listWindows", { includeAll: true })).map((w) => w.hwnd));
   const data = Object.fromEntries([...computer.identityMaps].filter(([hwnd]) => live.has(hwnd)).map(([hwnd, map]) => [hwnd, map.toJSON()]));
   mkdirSync(join(tmpdir(), "open-cu"), { recursive: true });
@@ -82,21 +89,23 @@ function print(output: ToolOutput, screenshotPath?: string): void {
 const USAGE = `open-cu ${VERSION}
 
 Usage:
-  open-cu mcp [--jev]              Run the MCP server on stdio
-  open-cu doctor [--jev]           Check the helper, input guard, approvals and Jev
+  open-cu mcp [--gemini|--jev]     Run the MCP server on stdio
+  open-cu doctor [--gemini|--jev]  Check the helper, input guard, approvals and targeting
   open-cu apps [--installed]       List running apps and their windows
   open-cu state <app> [--window <id>] [--query <words>] [--screenshot <file.jpg>] [--offscreen]
-  open-cu find <app> <description...>
+  open-cu find <app> <description...> [--limit <n>]
   open-cu call <tool> '<json args>'   Run one tool, e.g. call click '{"app":"notepad","target":"File menu"}'
   open-cu call <tool> -               Same, reading the JSON arguments from stdin
-  open-cu approve <app.exe>        Always allow an app
-  open-cu revoke <app.exe>         Remove an app from the allow list
+  open-cu approve <app>            Always allow an app
+  open-cu revoke <app>             Remove an app from the allow list
   open-cu approval [prompt|allowlist|all]   Show or set how apps get approved ("all" approves every app)
-  open-cu jev setup                Turn on Jev targeting: enter your TypeSafe API key (masked) and check it
-  open-cu jev on [--env-file <path>] | off | status
+  open-cu gemini setup             Turn on Gemini Decisions API targeting: enter your Gemini API key (masked) and check it
+  open-cu gemini on [--env-file <path>] [--model <id>] | off | status
+  open-cu jev setup                Turn on TypeSafe Jev targeting: enter your TypeSafe API key (masked) and check it
+  open-cu jev on [--env-file <path>] [--model <id>] | off | status
   open-cu config                   Show the config file path and contents
 
-Flags: --jev / --no-jev turn Jev targeting on or off for this run.`;
+Flags: --gemini / --no-gemini and --jev / --no-jev override targeting for this run.`;
 
 /** Read a secret without echoing it. Piped input (CI) is read as is. */
 async function promptSecret(question: string): Promise<string> {
@@ -128,56 +137,83 @@ async function promptSecret(question: string): Promise<string> {
   });
 }
 
-async function jevCommand(action: string | undefined, options: Flags["options"], config: Config): Promise<void> {
-  const report = async (settings: Config["jev"]) => {
-    const jev = new Jev({ ...settings, enabled: true });
-    const { source } = jev.credentials();
-    if (!settings.enabled) console.log("Jev targeting: off.");
+async function providerCommand(
+  kind: "jev" | "gemini",
+  action: string | undefined,
+  options: Flags["options"],
+  config: Config,
+): Promise<void> {
+  const isGemini = kind === "gemini";
+  const label = isGemini ? "Gemini Decisions API" : "Jev";
+  const keyEnvName = isGemini ? "GEMINI_API_KEY" : "TYPESAFE_API_KEY";
+  const envFileName = isGemini ? "gemini.env" : "jev.env";
+  const keyUrl = isGemini ? "https://aistudio.google.com/apikey" : "https://console.typesafe.ai/keys";
+  const apiOwner = isGemini ? "Google's Gemini Decisions API" : "TypeSafe's API";
+  const settings = isGemini ? config.gemini : config.jev;
+  const otherEnabled = isGemini ? config.jev.enabled : config.gemini.enabled;
+  const makeClient = (s: Config["jev"]): DecisionClient => (isGemini ? new GeminiDecisions(s) : new Jev(s));
+  const save = isGemini ? updateGeminiSettings : updateJevSettings;
+
+  const report = async (current: Config["jev"]) => {
+    const client = makeClient({ ...current, enabled: true });
+    const { source } = client.credentials();
+    if (!current.enabled) console.log(`${label} targeting: off.`);
     if (!source) {
-      console.log("No TypeSafe API key found. Run `open-cu jev setup` to add one.");
+      console.log(`No ${isGemini ? "Gemini" : "TypeSafe"} API key found. Run \`open-cu ${kind} setup\` to add one, or set ${keyEnvName}.`);
       return;
     }
     console.log(`Key: from ${source}.`);
     try {
-      const check = await jev.verify();
-      console.log(`Jev ${settings.enabled ? "targeting: on" : "is reachable"}, model ${check.model} answered in ${check.ms} ms.`);
+      const check = await client.verify();
+      console.log(`${label} ${current.enabled ? "targeting: on" : "is reachable"}, model ${check.model} answered in ${check.ms} ms.`);
     } catch (error) {
       console.log(`The key did not work: ${errorMessage(error).split("\n")[0]}`);
       process.exitCode = 1;
     }
   };
+
   switch (action) {
     case "setup": {
-      console.log("Jev picks UI elements from descriptions. Element names from the apps you use are sent to TypeSafe's API.");
-      console.log("Get a key at https://console.typesafe.ai/keys");
-      const key = await promptSecret("TypeSafe API key (input hidden): ");
+      console.log(`${label} picks UI elements from descriptions. Element names from the apps you use are sent to ${apiOwner}.`);
+      console.log(`Get a key at ${keyUrl}`);
+      const key = await promptSecret(`${isGemini ? "Gemini" : "TypeSafe"} API key (input hidden): `);
       if (!key) throw new Error("No key entered; nothing changed.");
-      const file = join(configDir(), "jev.env");
+      const file = join(configDir(), envFileName);
       mkdirSync(configDir(), { recursive: true });
-      writeFileSync(file, `TYPESAFE_API_KEY=${key}\n`, { mode: 0o600 });
-      updateJevSettings({ enabled: true, envFile: file });
-      console.log(`Saved to ${file} and turned Jev targeting on. New agent sessions use it.`);
-      await report({ ...config.jev, enabled: true, envFile: file });
+      writeFileSync(file, `${keyEnvName}=${key}\n`, { mode: 0o600 });
+      const model = options.get("model");
+      const change = { enabled: true, envFile: file, ...(typeof model === "string" ? { model } : {}) };
+      save(change);
+      console.log(
+        `Saved to ${file} and turned ${label} targeting on.${otherEnabled ? ` Turned ${isGemini ? "Jev" : "Gemini"} off.` : ""} New agent sessions use it.`,
+      );
+      await report({ ...settings, ...change });
       return;
     }
     case "on":
     case "off": {
       const envFile = options.get("env-file");
-      const change = { enabled: action === "on", ...(typeof envFile === "string" ? { envFile } : {}) };
-      updateJevSettings(change);
+      const model = options.get("model");
+      const change = {
+        enabled: action === "on",
+        ...(typeof envFile === "string" ? { envFile } : {}),
+        ...(typeof model === "string" ? { model } : {}),
+      };
+      save(change);
       if (action === "off") {
-        console.log("Jev targeting: off. New agent sessions use name matching only.");
+        console.log(`${label} targeting: off. New agent sessions use name matching only.`);
         return;
       }
-      await report({ ...config.jev, ...change });
+      if (otherEnabled) console.log(`Switched targeting from ${isGemini ? "Jev" : "Gemini Decisions API"} to ${label}.`);
+      await report({ ...settings, ...change });
       return;
     }
     case "status":
     case undefined:
-      await report(config.jev);
+      await report(settings);
       return;
     default:
-      throw new Error("Usage: open-cu jev <setup|on|off|status> [--env-file <path>]");
+      throw new Error(`Usage: open-cu ${kind} <setup|on|off|status> [--env-file <path>] [--model <id>]`);
   }
 }
 
@@ -185,7 +221,11 @@ async function main(): Promise<void> {
   const { positional, options } = parseArgs(process.argv.slice(2));
   const [command, ...rest] = positional;
   const jevFlag = options.has("jev") ? true : options.has("no-jev") ? false : undefined;
-  const config = loadConfig(jevFlag === undefined ? {} : { jev: jevFlag });
+  const geminiFlag = options.has("gemini") ? true : options.has("no-gemini") ? false : undefined;
+  const overrides: { jev?: boolean; gemini?: boolean } = {};
+  if (jevFlag !== undefined) overrides.jev = jevFlag;
+  if (geminiFlag !== undefined) overrides.gemini = geminiFlag;
+  const config = loadConfig(overrides);
 
   switch (command) {
     case "mcp":
@@ -193,9 +233,9 @@ async function main(): Promise<void> {
       return;
     case "approve":
     case "revoke": {
-      const exe = rest[0]?.toLowerCase();
-      if (!exe) throw new Error(`Usage: open-cu ${command} <app.exe>`);
-      const name = exe.endsWith(".exe") ? exe : `${exe}.exe`;
+      const exe = rest[0]?.trim().toLowerCase();
+      if (!exe) throw new Error(`Usage: open-cu ${command} <app>`);
+      const name = process.platform === "win32" && !exe.endsWith(".exe") ? `${exe}.exe` : exe;
       const apps = updateApprovedApps((list) => (command === "approve" ? [...new Set([...list, name])] : list.filter((app) => app !== name)));
       console.log(`Approved apps: ${apps.join(", ") || "none"}`);
       return;
@@ -217,7 +257,10 @@ async function main(): Promise<void> {
       return;
     }
     case "jev":
-      await jevCommand(rest[0], options, config);
+      await providerCommand("jev", rest[0], options, config);
+      return;
+    case "gemini":
+      await providerCommand("gemini", rest[0], options, config);
       return;
     case "config":
       console.log(configPath());
@@ -231,7 +274,7 @@ async function main(): Promise<void> {
   }
 
   const platform = createPlatform();
-  const computer = new Computer({ config, platform, jev: new Jev(config.jev), identities: loadIdentities() });
+  const computer = new Computer({ config, platform, decisions: createDecisionClient(config), identities: loadIdentities() });
   try {
     const window = options.get("window");
     const windowArg = typeof window === "string" ? { window } : {};
@@ -257,9 +300,19 @@ async function main(): Promise<void> {
         );
         break;
       }
-      case "find":
-        print(await computer.findElement({ app: rest[0], ...windowArg, description: rest.slice(1).join(" ") }));
+      case "find": {
+        const limitRaw = options.get("limit");
+        const limit = typeof limitRaw === "string" ? Number.parseInt(limitRaw, 10) : undefined;
+        print(
+          await computer.findElement({
+            app: rest[0],
+            ...windowArg,
+            description: rest.slice(1).join(" "),
+            ...(limit !== undefined && Number.isInteger(limit) ? { limit } : {}),
+          }),
+        );
         break;
+      }
       case "call": {
         const [tool, json] = rest;
         // "-" reads the arguments from stdin, which avoids shell quoting of JSON.

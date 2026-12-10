@@ -18,21 +18,25 @@ export function parseApprovalMode(value: string | undefined): ApprovalMode | und
   return APPROVAL_MODES.find((known) => known === mode);
 }
 export type ScreenshotMode = "auto" | "always" | "never";
+export type DecisionProvider = "jev" | "gemini";
 
-export type JevSettings = {
-  /** Use Jev to resolve `target` descriptions and check `expect` outcomes. */
+export type DecisionSettings = {
+  /** Use this provider to resolve `target` descriptions and check `expect` outcomes. */
   enabled: boolean;
   model?: string;
-  /** A .env file holding TYPESAFE_API_KEY (and optionally TYPESAFE_MODEL). */
+  /** A .env file holding the provider's API key (and optional model). */
   envFile?: string;
   /** Minimum Choice confidence, in both option orders, to act without asking. */
   minConfidence: number;
   /** Minimum probability that the described element exists at all. */
   minPresence: number;
-  /** Most candidates sent in one Choice (the API allows 255). */
+  /** Most candidates sent in one Choice (up to 254; the APIs allow 255 options including "none"). */
   maxCandidates: number;
   timeoutMs: number;
 };
+
+export type JevSettings = DecisionSettings;
+export type GeminiSettings = DecisionSettings;
 
 export type Config = {
   approval: ApprovalMode;
@@ -52,6 +56,7 @@ export type Config = {
   /** Hide the overlay after this long without agent activity. */
   overlayIdleMs: number;
   jev: JevSettings;
+  gemini: GeminiSettings;
 };
 
 export const DEFAULT_CONFIG: Config = {
@@ -70,6 +75,13 @@ export const DEFAULT_CONFIG: Config = {
     minPresence: 0.5,
     maxCandidates: 120,
     timeoutMs: 4000,
+  },
+  gemini: {
+    enabled: false,
+    minConfidence: 0.5,
+    minPresence: 0.5,
+    maxCandidates: 120,
+    timeoutMs: 5000,
   },
 };
 
@@ -101,12 +113,13 @@ function envFlag(name: string): boolean | undefined {
 }
 
 /** Defaults, then the config file, then environment overrides. */
-export function loadConfig(overrides: { jev?: boolean } = {}): Config {
+export function loadConfig(overrides: { jev?: boolean; gemini?: boolean } = {}): Config {
   const file = readFileConfig(configPath());
   const config: Config = {
     ...DEFAULT_CONFIG,
     ...file,
     jev: { ...DEFAULT_CONFIG.jev, ...file.jev },
+    gemini: { ...DEFAULT_CONFIG.gemini, ...file.gemini },
   };
   config.approval = parseApprovalMode(file.approval) ?? DEFAULT_CONFIG.approval;
   const approval = parseApprovalMode(process.env.OCU_APPROVAL);
@@ -115,9 +128,40 @@ export function loadConfig(overrides: { jev?: boolean } = {}): Config {
   if (screenshots && ["auto", "always", "never"].includes(screenshots)) config.screenshots = screenshots;
   const overlay = envFlag("OCU_OVERLAY");
   if (overlay !== undefined) config.overlay = overlay;
-  const jev = overrides.jev ?? envFlag("OCU_JEV");
-  if (jev !== undefined) config.jev.enabled = jev;
+
+  const provider = process.env.OCU_DECISIONS?.trim().toLowerCase();
+  if (provider === "gemini") {
+    config.gemini.enabled = true;
+    config.jev.enabled = false;
+  } else if (provider === "jev") {
+    config.jev.enabled = true;
+    config.gemini.enabled = false;
+  } else if (provider === "off" || provider === "none") {
+    config.jev.enabled = false;
+    config.gemini.enabled = false;
+  }
+
+  const jevEnv = envFlag("OCU_JEV");
+  const geminiEnv = envFlag("OCU_GEMINI");
+  if (jevEnv !== undefined) {
+    config.jev.enabled = jevEnv;
+    if (jevEnv && geminiEnv === undefined && overrides.gemini === undefined) config.gemini.enabled = false;
+  }
+  if (geminiEnv !== undefined) {
+    config.gemini.enabled = geminiEnv;
+    if (geminiEnv && jevEnv === undefined && overrides.jev === undefined) config.jev.enabled = false;
+  }
+  if (overrides.jev !== undefined) {
+    config.jev.enabled = overrides.jev;
+    if (overrides.jev && overrides.gemini === undefined) config.gemini.enabled = false;
+  }
+  if (overrides.gemini !== undefined) {
+    config.gemini.enabled = overrides.gemini;
+    if (overrides.gemini && overrides.jev === undefined) config.jev.enabled = false;
+  }
+
   if (process.env.OCU_JEV_MODEL) config.jev.model = process.env.OCU_JEV_MODEL;
+  if (process.env.OCU_GEMINI_MODEL) config.gemini.model = process.env.OCU_GEMINI_MODEL;
   return config;
 }
 
@@ -143,5 +187,23 @@ export function setApprovalMode(mode: ApprovalMode): void {
 }
 
 export function updateJevSettings(change: Partial<JevSettings>): void {
-  updateConfigFile((file) => ({ ...file, jev: { ...file.jev, ...change } as JevSettings }));
+  updateConfigFile((file) => {
+    const next: Partial<Config> = { ...file, jev: { ...file.jev, ...change } as JevSettings };
+    // Enabling Jev turns Gemini off so only one targeting provider is active at a time.
+    if (change.enabled === true && file.gemini?.enabled) {
+      next.gemini = { ...file.gemini, enabled: false } as GeminiSettings;
+    }
+    return next;
+  });
+}
+
+export function updateGeminiSettings(change: Partial<GeminiSettings>): void {
+  updateConfigFile((file) => {
+    const next: Partial<Config> = { ...file, gemini: { ...file.gemini, ...change } as GeminiSettings };
+    // Enabling Gemini turns Jev off so only one targeting provider is active at a time.
+    if (change.enabled === true && file.jev?.enabled) {
+      next.jev = { ...file.jev, enabled: false } as JevSettings;
+    }
+    return next;
+  });
 }
