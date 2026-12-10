@@ -37,14 +37,20 @@ The repository is the plugin: GitHub installs in every client copy it as is.
   - portable `plugin.json` + `mcp.json` + `skills/` (Codex reads these);
   - `.claude-plugin/plugin.json` (inline MCP server) and `.claude-plugin/marketplace.json`;
   - `.agents/plugins/marketplace.json` (Codex);
-  - `index.js` → `opencode/index.mjs` (OpenCode v2).
-- **One version** in `package.json`, both `plugin.json` files and `VERSION` in
+  - `index.js` → `opencode/index.mjs` (OpenCode v2);
+  - `.antigravity-plugin/plugin.json` + `mcp_config.json` (Antigravity; it ignores
+    `mcp.json` and prefers this manifest over the root `plugin.json`);
+  - `gemini-extension.json` (Gemini CLI; it reads `skills/` itself).
+- **One version** in `package.json`, all four plugin manifests (`plugin.json`,
+  `.claude-plugin/`, `.antigravity-plugin/`, `gemini-extension.json`) and `VERSION` in
   `src/server.ts`.
 - **No script named `build` or `prepare`:** npm would prepare Git installs and fail.
 - **Verify installs** in isolated profiles:
   - `CLAUDE_CONFIG_DIR`;
   - `CODEX_HOME`;
-  - OpenCode `XDG_*` folders plus `opencode service set port <port>`.
+  - OpenCode `XDG_*` folders plus `opencode service set port <port>`;
+  - Antigravity: `USERPROFILE`/`HOME` pointed at a temp folder for `agy plugin install`
+    (`agy plugin validate .` checks the manifest without installing).
 
   Then run `node scripts/check-installed.mjs <installed dist/cli.mjs>`, and record the
   results in `docs/compatibility.md`.

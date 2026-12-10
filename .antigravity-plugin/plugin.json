@@ -1,0 +1,17 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "open-cu",
+  "displayName": "Open Computer Use",
+  "version": "0.2.2",
+  "author": { "name": "ossianravn", "url": "https://github.com/ossianravn" },
+  "description": "Operate Windows and macOS desktop apps from your agent through their accessibility tree, with optional TypeSafe Jev targeting.",
+  "homepage": "https://github.com/ossianravn/open-computer-use",
+  "repository": "https://github.com/ossianravn/open-computer-use",
+  "license": "MIT",
+  "keywords": ["computer-use", "desktop", "ui-automation", "accessibility", "mcp", "windows", "macos"],
+  "suggestedPrompts": [
+    "List the apps currently open on my desktop using open-cu",
+    "Open Calculator and work out 7 × 6 by clicking its buttons",
+    "Read the window I have open and tell me what it shows"
+  ]
+}

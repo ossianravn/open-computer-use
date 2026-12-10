@@ -30,6 +30,9 @@
     "skills",
     "plugin.json",
     "mcp.json",
+    "mcp_config.json",
+    "gemini-extension.json",
+    ".antigravity-plugin",
     "docs",
     "README.md",
     "LICENSE"

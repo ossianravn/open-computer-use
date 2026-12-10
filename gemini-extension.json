@@ -1,0 +1,11 @@
+{
+  "name": "open-cu",
+  "version": "0.2.2",
+  "description": "Operate Windows and macOS desktop apps from your agent through their accessibility tree, with optional TypeSafe Jev targeting.",
+  "mcpServers": {
+    "open-cu": {
+      "command": "node",
+      "args": ["${extensionPath}${/}dist${/}cli.mjs", "mcp"]
+    }
+  }
+}

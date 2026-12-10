@@ -36,7 +36,28 @@ context, which is expected. `npm run validate` checks versions, names, the skill
 frontmatter and artifact freshness. `npm pack --dry-run` lists 13 files: the bundle,
 helper, adapter, manifests, skill, docs, license and readme.
 
+## Antigravity and Gemini CLI (10 December 2026)
+
+Same machine. Manifest formats checked against antigravity.google/docs/build-plugins
+and geminicli.com/docs/extensions/reference on this date.
+
+| Route | Version | Commands | Result |
+|---|---|---|---|
+| Antigravity CLI | `agy` 1.5.27 | `agy plugin validate .`; `agy plugin install <clean copy of the working tree>` and `agy plugin install https://github.com/ossianravn/open-computer-use`, each with `USERPROFILE`/`HOME` set to a temp folder | Loads from `.antigravity-plugin/plugin.json`; `agy plugin list` shows `open-cu (enabled, 0.2.2)`, 1 skill, 1 MCP server. `scripts/check-installed.mjs` against the installed copy listed 12 tools and ran `list_apps`. `validate --strict` fails only on three expected warnings: `AGENTS.md`, `mcp.json` and the root `plugin.json` are for other hosts and are ignored. |
+| Gemini CLI | not installed | — | Not exercised. `gemini-extension.json` follows the documented format (`${extensionPath}${/}dist${/}cli.mjs`; the extension's `skills/` folder is discovered by Gemini CLI). |
+
+Found on the way: before `mcp_config.json` existed, `agy plugin install` from GitHub
+reported "1 MCP server installed" (it counted `mcp.json`), yet `agy plugin validate`
+said the plugin had no MCP servers at runtime, because Antigravity reads `mcp.json` only
+behind its `enable-agent-plugins-spec` flag. Version 0.2.2 as first published therefore
+gave Antigravity users the skill without the tools.
+
 ## Not yet exercised
+
+- **Antigravity in a live conversation:** the agent seeing the tools, and the
+  Antigravity app's and IDE's plugin screens. The install and the installed server were
+  checked; no Antigravity conversation was run, to keep the user's profile untouched.
+- **Gemini CLI:** anything beyond the manifest (see above).
 
 - **Codex desktop:** the **Plugins** panel install controls. The CLI path above was
   checked.

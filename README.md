@@ -2,11 +2,12 @@
 
 ![open-cu: computer use for every agent. Claude Code, Codex, OpenCode and any MCP client.](docs/assets/header.jpg)
 
-[![Version 0.2.2](https://img.shields.io/badge/version-v0.2.2-D4572A)](#compatibility-and-status) [![Claude Code plugin](https://img.shields.io/badge/Claude_Code-plugin-D97757?logo=claude&logoColor=white)](#claude-code) [![Codex plugin](https://img.shields.io/badge/Codex-plugin-202020)](#codex) [![OpenCode v2 plugin](https://img.shields.io/badge/OpenCode_v2-plugin-343434)](#opencode-v2) [![Any MCP client](https://img.shields.io/badge/MCP-any_client-5A5A5A)](#any-other-mcp-client) [![Windows 10/11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4)](#install) [![Node.js 22.18+](https://img.shields.io/badge/Node.js-22.18%2B-5FA04E?logo=nodedotjs&logoColor=white)](#install) [![MIT license](https://img.shields.io/badge/license-MIT-3568C8)](LICENSE)
+[![Version 0.2.2](https://img.shields.io/badge/version-v0.2.2-D4572A)](#compatibility-and-status) [![Claude Code plugin](https://img.shields.io/badge/Claude_Code-plugin-D97757?logo=claude&logoColor=white)](#claude-code) [![Codex plugin](https://img.shields.io/badge/Codex-plugin-202020)](#codex) [![OpenCode v2 plugin](https://img.shields.io/badge/OpenCode_v2-plugin-343434)](#opencode-v2) [![Antigravity plugin](https://img.shields.io/badge/Antigravity-plugin-4285F4)](#antigravity) [![Gemini CLI extension](https://img.shields.io/badge/Gemini_CLI-extension-8E75B2)](#gemini-cli) [![Any MCP client](https://img.shields.io/badge/MCP-any_client-5A5A5A)](#any-other-mcp-client) [![Windows 10/11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4)](#install) [![Node.js 22.18+](https://img.shields.io/badge/Node.js-22.18%2B-5FA04E?logo=nodedotjs&logoColor=white)](#install) [![MIT license](https://img.shields.io/badge/license-MIT-3568C8)](LICENSE)
 
 **Let your coding agent use the apps on your computer.**
 
-open-cu (Open Computer Use) lets **Claude Code, Codex, OpenCode or any MCP client** read
+open-cu (Open Computer Use) lets **Claude Code, Codex, OpenCode, Antigravity, Gemini CLI
+or any MCP client** read
 and operate Windows and macOS desktop apps. It can open an app, read its window, click buttons,
 fill in forms and type, and it reports back only what changed. It speaks the same tool
 language as OpenAI's Codex Computer Use, but it is open source and works with any agent.
@@ -74,6 +75,8 @@ Choose your client:
 | **Claude Code** | [Paste two slash commands into your session](#claude-code) |
 | **Codex** | [Register the marketplace, then install in Plugins](#codex) |
 | **OpenCode v2** | [Run one install command](#opencode-v2) |
+| **Antigravity** (app, IDE and `agy` CLI) | [Run one install command](#antigravity) |
+| **Gemini CLI** | [Run one install command](#gemini-cli) |
 | **Anything else that speaks MCP** | [Add one server entry](#any-other-mcp-client) |
 
 ### macOS permissions
@@ -230,6 +233,53 @@ continue with [First steps](#first-steps). The plugin adds both the tools and th
 open-cu skill, which teaches the agent the workflow. OpenCode v1 is not supported.
 
 You can also ask OpenCode to run these commands for you.
+
+### Antigravity
+
+Antigravity's app, IDE and `agy` CLI share one plugin folder
+(`~/.gemini/config/plugins`), so one install covers all three.
+
+1. Install the plugin from your terminal:
+
+   ```sh
+   agy plugin install https://github.com/ossianravn/open-computer-use
+   ```
+
+2. Check it:
+
+   ```sh
+   agy plugin list
+   ```
+
+**Ready when** the list shows `open-cu (enabled, 0.2.2)` with **1 skill, 1 MCP server**.
+Start a new conversation; `/mcp` lists `open-cu`. Continue with
+[First steps](#first-steps).
+
+If you already installed open-cu as a Gemini CLI extension or a Claude Code plugin,
+`agy plugin import gemini` or `agy plugin import claude` brings it over instead.
+
+### Gemini CLI
+
+> [!NOTE]
+> On a free or Google One plan, Google replaced Gemini CLI with Antigravity CLI in
+> June 2026. Use the [Antigravity](#antigravity) steps instead.
+
+1. Install the extension from your terminal, and accept when Gemini CLI lists the MCP
+   server and skill it adds:
+
+   ```sh
+   gemini extensions install https://github.com/ossianravn/open-computer-use
+   ```
+
+2. Start Gemini CLI again. In a session, enter:
+
+   ```text
+   /mcp
+   ```
+
+**Ready when** `/mcp` shows `open-cu` connected and `/skills list` includes `open-cu`.
+Gemini CLI keeps local MCP servers disconnected in folders you have not trusted; trust
+the folder when it asks. Continue with [First steps](#first-steps).
 
 ### Any other MCP client
 
@@ -427,7 +477,7 @@ element numbers, diffs and Jev.
 |---|---|
 | Repository not found / permission denied | The repository is private: check that your Git credentials have access. |
 | `node` or `npm` not found | Install Node.js 22.18+ and reopen your client so it picks up the new PATH. |
-| Tools missing after installing | Start a new session. Claude Code: `/plugin` → **Installed**, then `/reload-plugins`. OpenCode: `opencode service restart`, then `opencode mcp list`. |
+| Tools missing after installing | Start a new session. Claude Code: `/plugin` → **Installed**, then `/reload-plugins`. OpenCode: `opencode service restart`, then `opencode mcp list`. Antigravity: `agy plugin list` must show **1 MCP server**. Gemini CLI: restart it, then `/mcp`. |
 | `app_not_approved` | Only in `prompt` or `allowlist` mode: run `open-cu approve <app>.exe`, or `open-cu approval all` to go back to the default. |
 | `app_blocked` | You listed that app in `blockedApps`; do that step yourself or remove it from the list. |
 | `stopped_by_user` | Someone pressed Esc. Tell the agent when to continue. |
@@ -449,6 +499,8 @@ can show approval prompts.
 | Claude Code | `claude plugin marketplace update open-cu`, then `claude plugin update open-cu@open-cu` | `claude plugin uninstall open-cu@open-cu` |
 | Codex | `codex plugin marketplace upgrade`, then reinstall from **Plugins** or `codex plugin add open-cu@open-cu` | `codex plugin remove open-cu@open-cu` |
 | OpenCode v2 | `opencode plugin update`, then `opencode service restart` | `opencode plugin remove github:ossianravn/open-computer-use` |
+| Antigravity | `agy plugin install https://github.com/ossianravn/open-computer-use` again | `agy plugin uninstall open-cu` |
+| Gemini CLI | `gemini extensions update open-cu` | `gemini extensions uninstall open-cu` |
 | npx config | Picks up new versions when npm's cache refreshes | Remove the server entry |
 | `open-cu` command | `npm install -g github:ossianravn/open-computer-use` | `npm uninstall -g @ossianravn/open-cu` |
 
@@ -466,6 +518,11 @@ checked over MCP:
 - OpenCode 2.0.18
 - npx and global npm (npm 11.17)
 
+On 10 December 2026, Antigravity CLI 1.5.27 (`agy`) installed the plugin from GitHub and
+from a folder into an isolated profile, and the installed server passed the same MCP
+check. Gemini CLI support follows its documented extension format but has not been
+installed and run yet.
+
 Also verified:
 
 - 20 unit tests and 8 end-to-end tests that drive a real app through an MCP client.
@@ -477,7 +534,8 @@ fixture suite. Linux still has no helper. The full evidence and gaps are in
 [docs/compatibility.md](docs/compatibility.md).
 
 The package follows [Agent Plugins 1.0](https://agent-plugins.org/specification), with
-native manifests for Claude Code and Codex and an adapter for OpenCode v2. It is not
+native manifests for Claude Code, Codex, Antigravity and Gemini CLI, and an adapter for
+OpenCode v2. It is not
 published to npm.
 
 ## Development

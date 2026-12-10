@@ -24,11 +24,16 @@ const claude = json(".claude-plugin/plugin.json");
 const claudeMarket = json(".claude-plugin/marketplace.json");
 const codexMarket = json(".agents/plugins/marketplace.json");
 const mcp = json("mcp.json");
+const antigravity = json(".antigravity-plugin/plugin.json");
+const antigravityMcp = json("mcp_config.json");
+const gemini = json("gemini-extension.json");
 const serverVersion = read("src/server.ts").match(/export const VERSION = "([^"]+)"/)?.[1];
 
 for (const [label, version] of [
   ["plugin.json", portable.version],
   [".claude-plugin/plugin.json", claude.version],
+  [".antigravity-plugin/plugin.json", antigravity.version],
+  ["gemini-extension.json", gemini.version],
   ["src/server.ts VERSION", serverVersion],
 ]) {
   if (version !== pkg.version) problems.push(`${label} version ${version} differs from package.json ${pkg.version}`);
@@ -36,12 +41,17 @@ for (const [label, version] of [
 for (const [label, name] of [
   ["plugin.json", portable.name],
   [".claude-plugin/plugin.json", claude.name],
+  [".antigravity-plugin/plugin.json", antigravity.name],
+  ["gemini-extension.json", gemini.name],
   [".claude-plugin/marketplace.json plugin", claudeMarket.plugins?.[0]?.name],
   [".agents/plugins/marketplace.json plugin", codexMarket.plugins?.[0]?.name],
 ]) {
   if (name !== "open-cu") problems.push(`${label} name is ${name}, expected open-cu`);
 }
 if (!mcp.mcpServers?.["open-cu"]?.args?.[0]?.startsWith("${PLUGIN_ROOT}/")) problems.push("mcp.json must start open-cu from ${PLUGIN_ROOT}");
+// Antigravity reads mcp_config.json (it ignores mcp.json); Gemini CLI reads gemini-extension.json.
+if (antigravityMcp.mcpServers?.["open-cu"]?.args?.[0] !== "${PLUGIN_ROOT}/dist/cli.mjs") problems.push("mcp_config.json must start open-cu from ${PLUGIN_ROOT}/dist/cli.mjs");
+if (gemini.mcpServers?.["open-cu"]?.args?.[0] !== "${extensionPath}${/}dist${/}cli.mjs") problems.push("gemini-extension.json must start open-cu from ${extensionPath}${/}dist${/}cli.mjs");
 
 const skillPath = "skills/open-cu/SKILL.md";
 const skill = existsSync(join(root, skillPath)) ? read(skillPath) : "";
