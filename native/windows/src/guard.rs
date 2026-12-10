@@ -24,6 +24,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::rpc::RpcError;
 
 static START: OnceLock<Instant> = OnceLock::new();
+static USER_ACTIVE_MS: OnceLock<u64> = OnceLock::new();
+static STOP_LATCH_MS: OnceLock<u64> = OnceLock::new();
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static LAST_INPUT: AtomicU64 = AtomicU64::new(0);
 static LAST_ESC: AtomicU64 = AtomicU64::new(0);
@@ -39,11 +41,11 @@ fn env_ms(name: &str, default: u64) -> u64 {
 }
 
 fn user_active_ms() -> u64 {
-    env_ms("OCU_USER_ACTIVE_MS", 700)
+    *USER_ACTIVE_MS.get_or_init(|| env_ms("OCU_USER_ACTIVE_MS", 700))
 }
 
 fn stop_latch_ms() -> u64 {
-    env_ms("OCU_STOP_LATCH_MS", 20_000)
+    *STOP_LATCH_MS.get_or_init(|| env_ms("OCU_STOP_LATCH_MS", 20_000))
 }
 
 unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -104,8 +106,7 @@ pub fn stop_requested() -> bool {
 
 /// Fail when the user pressed Esc recently. Applies to every state-changing call.
 pub fn check_stop() -> Result<(), RpcError> {
-    let esc = LAST_ESC.load(Ordering::Relaxed);
-    if esc > CLEARED_AT.load(Ordering::Relaxed) && ago(esc).is_some_and(|ms| ms < stop_latch_ms()) {
+    if stop_requested() {
         return Err(RpcError::new(
             "stopped_by_user",
             "The user pressed Esc to stop computer use. Stop acting and ask the user how to continue.",

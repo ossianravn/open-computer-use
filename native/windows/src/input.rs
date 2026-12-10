@@ -4,6 +4,7 @@
 //! front and refuses to deliver input when the point lands on another app's window, so
 //! an overlay or a popup from a different process never receives the click.
 
+use std::sync::OnceLock;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -12,12 +13,12 @@ use serde_json::{Value, json};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GA_ROOT, GetAncestor, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, SMTO_ABORTIFHUNG,
+    GA_ROOT, GetAncestor, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, IsWindow, SMTO_ABORTIFHUNG,
     SendMessageTimeoutW, SetCursorPos, WM_NULL, WindowFromPoint,
 };
 
 use crate::rpc::{RpcError, parse};
-use crate::windows_enum::{bring_to_front, ensure_window, hwnd_value};
+use crate::windows_enum::{bring_to_front, ensure_window, hwnd_from, hwnd_value};
 
 fn send(inputs: &[INPUT]) -> Result<(), RpcError> {
     if inputs.is_empty() {
@@ -393,8 +394,10 @@ fn catch_up(window: HWND) {
     }
 }
 
+static KEY_DELAY_MS: OnceLock<u64> = OnceLock::new();
+
 fn key_delay_ms() -> u64 {
-    std::env::var("OCU_KEY_DELAY_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(5)
+    *KEY_DELAY_MS.get_or_init(|| std::env::var("OCU_KEY_DELAY_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(5))
 }
 
 /// Wait until the focused element's text has taken `units` more characters (or has
@@ -572,8 +575,8 @@ fn named_key(name: &str) -> Option<VIRTUAL_KEY> {
 }
 
 /// A single printable character: letters and digits map to their virtual keys; other
-/// characters go through the active keyboard layout.
-fn char_key(name: &str) -> Option<(VIRTUAL_KEY, Vec<VIRTUAL_KEY>)> {
+/// characters go through the target window's keyboard layout when available.
+fn char_key(name: &str, layout: Option<HKL>) -> Option<(VIRTUAL_KEY, Vec<VIRTUAL_KEY>)> {
     let mut chars = name.chars();
     let ch = chars.next()?;
     if chars.next().is_some() {
@@ -586,7 +589,12 @@ fn char_key(name: &str) -> Option<(VIRTUAL_KEY, Vec<VIRTUAL_KEY>)> {
     if ch.encode_utf16(&mut units).len() != 1 {
         return None;
     }
-    let scan = unsafe { VkKeyScanW(units[0]) };
+    let scan = unsafe {
+        match layout {
+            Some(hkl) => VkKeyScanExW(units[0], hkl),
+            None => VkKeyScanW(units[0]),
+        }
+    };
     if scan == -1 {
         return None;
     }
@@ -596,11 +604,11 @@ fn char_key(name: &str) -> Option<(VIRTUAL_KEY, Vec<VIRTUAL_KEY>)> {
     if shift_state & 1 != 0 {
         extra.push(VK_SHIFT);
     }
-    if shift_state & 2 != 0 {
-        extra.push(VK_CONTROL);
-    }
-    if shift_state & 4 != 0 {
-        extra.push(VK_MENU);
+    match shift_state & 6 {
+        6 => extra.push(VK_RMENU),
+        2 => extra.push(VK_CONTROL),
+        4 => extra.push(VK_MENU),
+        _ => {}
     }
     Some((vk, extra))
 }
@@ -614,8 +622,25 @@ struct KeyParams {
     repeat: u32,
 }
 
+fn target_layout(hwnd: Option<i64>) -> Option<HKL> {
+    unsafe {
+        let window = hwnd
+            .map(hwnd_from)
+            .filter(|&h| IsWindow(Some(h)).as_bool())
+            .unwrap_or_else(|| GetForegroundWindow());
+        if window.is_invalid() {
+            return None;
+        }
+        let thread = GetWindowThreadProcessId(window, None);
+        if thread == 0 {
+            return None;
+        }
+        Some(GetKeyboardLayout(thread))
+    }
+}
+
 /// Parse "ctrl+shift+s", "Return", "super+c", "KP_0" into held modifiers plus one key.
-fn parse_chord(chord: &str) -> Result<Vec<VIRTUAL_KEY>, RpcError> {
+fn parse_chord_with_layout(chord: &str, layout: Option<HKL>) -> Result<Vec<VIRTUAL_KEY>, RpcError> {
     let parts: Vec<&str> = if chord == "+" { vec!["+"] } else { chord.split('+').map(str::trim).collect() };
     if parts.iter().any(|part| part.is_empty()) {
         return Err(unknown_key(chord));
@@ -627,7 +652,7 @@ fn parse_chord(chord: &str) -> Result<Vec<VIRTUAL_KEY>, RpcError> {
     }
     if let Some(vk) = named_key(last) {
         keys.push(vk);
-    } else if let Some((vk, extra)) = char_key(last) {
+    } else if let Some((vk, extra)) = char_key(last, layout) {
         for vk in extra {
             if !keys.contains(&vk) {
                 keys.push(vk);
@@ -640,9 +665,14 @@ fn parse_chord(chord: &str) -> Result<Vec<VIRTUAL_KEY>, RpcError> {
     Ok(keys)
 }
 
+#[cfg(test)]
+fn parse_chord(chord: &str) -> Result<Vec<VIRTUAL_KEY>, RpcError> {
+    parse_chord_with_layout(chord, None)
+}
+
 pub fn press_key(params: Value) -> Result<Value, RpcError> {
     let params: KeyParams = parse(params)?;
-    let keys = parse_chord(&params.key)?;
+    let keys = parse_chord_with_layout(&params.key, target_layout(params.hwnd))?;
     let foreground = prepare_target(params.hwnd, None, true)?;
     for index in 0..params.repeat.clamp(1, 50) {
         if index > 0 {

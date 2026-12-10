@@ -1,5 +1,7 @@
 //! Top-level window inventory and activation.
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
@@ -170,53 +172,73 @@ fn file_name(path: &str) -> String {
     path.rsplit(['\\', '/']).next().unwrap_or(path).to_string()
 }
 
-pub fn describe_window(hwnd: HWND) -> WindowInfo {
+fn cached_process_path(pid: u32, cache: &mut HashMap<u32, Option<String>>) -> Option<String> {
+    cache.entry(pid).or_insert_with(|| process_path(pid)).clone()
+}
+
+fn check_app_window(
+    hwnd: HWND,
+    visible_uncloaked: bool,
+    has_title: bool,
+    minimized: bool,
+    rect: Rect,
+    owner: Option<i64>,
+) -> bool {
+    if !visible_uncloaked || !has_title {
+        return false;
+    }
+    let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+    if ex_style & WS_EX_APPWINDOW.0 == 0 && (ex_style & WS_EX_TOOLWINDOW.0 != 0 || owner.is_some()) {
+        return false;
+    }
+    minimized || (rect.width > 1 && rect.height > 1)
+}
+
+fn describe_window_with_cache(
+    hwnd: HWND,
+    foreground_hwnd: HWND,
+    visible_uncloaked: Option<bool>,
+    pid_paths: &mut HashMap<u32, Option<String>>,
+) -> WindowInfo {
     let mut pid = window_pid(hwnd);
-    let mut exe_path = process_path(pid);
+    let mut exe_path = cached_process_path(pid, pid_paths);
     if exe_path.as_deref().map(file_name).is_some_and(|name| name.eq_ignore_ascii_case("ApplicationFrameHost.exe")) {
         if let Some(hosted) = hosted_app_pid(hwnd, pid) {
             pid = hosted;
-            exe_path = process_path(hosted).or(exe_path);
+            exe_path = cached_process_path(hosted, pid_paths).or(exe_path);
         }
     }
     let process_name = exe_path.as_deref().map(file_name).unwrap_or_default();
     unsafe {
+        let title = window_text(hwnd);
+        let rect = frame_rect(hwnd);
+        let minimized = IsIconic(hwnd).as_bool();
+        let owner = GetWindow(hwnd, GW_OWNER).ok().filter(|owner| !owner.is_invalid()).map(hwnd_value);
+        let vis = visible_uncloaked.unwrap_or_else(|| IsWindowVisible(hwnd).as_bool() && !is_cloaked(hwnd));
+        let app_window = check_app_window(hwnd, vis, !title.is_empty(), minimized, rect, owner);
         WindowInfo {
             hwnd: hwnd_value(hwnd),
-            title: window_text(hwnd),
+            title,
             class_name: class_name(hwnd),
             pid,
             process_name,
             exe_path,
-            rect: frame_rect(hwnd),
-            minimized: IsIconic(hwnd).as_bool(),
+            rect,
+            minimized,
             maximized: IsZoomed(hwnd).as_bool(),
-            foreground: GetForegroundWindow() == hwnd,
+            foreground: foreground_hwnd == hwnd,
             enabled: IsWindowEnabled(hwnd).as_bool(),
-            owner: GetWindow(hwnd, GW_OWNER).ok().filter(|owner| !owner.is_invalid()).map(hwnd_value),
-            app_window: is_app_window(hwnd),
+            owner,
+            app_window,
             dpi: GetDpiForWindow(hwnd),
         }
     }
 }
 
-/// An app window a person would see in the taskbar or Alt+Tab.
-fn is_app_window(hwnd: HWND) -> bool {
-    unsafe {
-        if !IsWindowVisible(hwnd).as_bool() || is_cloaked(hwnd) {
-            return false;
-        }
-        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-        let has_owner = GetWindow(hwnd, GW_OWNER).is_ok_and(|owner| !owner.is_invalid());
-        if ex_style & WS_EX_APPWINDOW.0 == 0 && (ex_style & WS_EX_TOOLWINDOW.0 != 0 || has_owner) {
-            return false;
-        }
-        if GetWindowTextLengthW(hwnd) == 0 {
-            return false;
-        }
-        let rect = frame_rect(hwnd);
-        IsIconic(hwnd).as_bool() || (rect.width > 1 && rect.height > 1)
-    }
+pub fn describe_window(hwnd: HWND) -> WindowInfo {
+    let mut pid_paths = HashMap::new();
+    let foreground = unsafe { GetForegroundWindow() };
+    describe_window_with_cache(hwnd, foreground, None, &mut pid_paths)
 }
 
 #[derive(Deserialize, Default)]
@@ -238,19 +260,34 @@ pub fn list_windows(params: Value) -> Result<Value, RpcError> {
         EnumWindows(Some(collect), LPARAM(&mut handles as *mut Vec<HWND> as isize))?;
     }
     let own_pid = std::process::id();
-    let windows: Vec<WindowInfo> = handles
-        .into_iter()
+    let foreground = unsafe { GetForegroundWindow() };
+    let mut pid_paths: HashMap<u32, Option<String>> = HashMap::new();
+    let mut windows: Vec<WindowInfo> = Vec::with_capacity(handles.len().min(64));
+    for hwnd in handles {
         // The helper's own overlay windows are not apps.
-        .filter(|&hwnd| window_pid(hwnd) != own_pid)
-        .filter(|&hwnd| {
-            if params.include_all {
-                unsafe { IsWindowVisible(hwnd).as_bool() && !is_cloaked(hwnd) }
-            } else {
-                is_app_window(hwnd)
+        if window_pid(hwnd) == own_pid {
+            continue;
+        }
+        let visible_uncloaked = unsafe { IsWindowVisible(hwnd).as_bool() && !is_cloaked(hwnd) };
+        if !visible_uncloaked {
+            continue;
+        }
+        if !params.include_all {
+            // Fast cheap rejection before OpenProcess / DWM calls for non-app windows.
+            if unsafe { GetWindowTextLengthW(hwnd) } == 0 {
+                continue;
             }
-        })
-        .map(describe_window)
-        .collect();
+            let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+            let has_owner = unsafe { GetWindow(hwnd, GW_OWNER) }.is_ok_and(|owner| !owner.is_invalid());
+            if ex_style & WS_EX_APPWINDOW.0 == 0 && (ex_style & WS_EX_TOOLWINDOW.0 != 0 || has_owner) {
+                continue;
+            }
+        }
+        let info = describe_window_with_cache(hwnd, foreground, Some(true), &mut pid_paths);
+        if params.include_all || info.app_window {
+            windows.push(info);
+        }
+    }
     to_value(windows)
 }
 

@@ -110,8 +110,8 @@ fn with_bitmap(width: i32, height: i32, draw: impl FnOnce(HDC, HDC) -> bool) -> 
 
 fn is_blank(image: &Bgra) -> bool {
     // Sample a grid; a fully black or fully transparent frame means nothing was rendered.
-    let step = ((image.pixels.len() / 4) / 2048).max(1) * 4;
-    image.pixels.chunks_exact(4).step_by(step / 4).all(|px| px[0] == 0 && px[1] == 0 && px[2] == 0)
+    let step = ((image.pixels.len() / 4) / 2048).max(1);
+    image.pixels.chunks_exact(4).step_by(step).all(|px| px[0] == 0 && px[1] == 0 && px[2] == 0)
 }
 
 fn capture_screen_area(rect: Rect) -> Result<Bgra, RpcError> {
@@ -169,10 +169,16 @@ fn render_ratio(hwnd: HWND) -> f64 {
 }
 
 fn encode(image: Bgra, max_edge: u32, format: &str, quality: u8) -> Result<(String, u32, u32, &'static str), RpcError> {
-    let mut rgb = RgbImage::new(image.width as u32, image.height as u32);
-    for (pixel, bgra) in rgb.pixels_mut().zip(image.pixels.chunks_exact(4)) {
-        *pixel = image::Rgb([bgra[2], bgra[1], bgra[0]]);
+    let width = image.width as u32;
+    let height = image.height as u32;
+    let mut rgb_buf = vec![0u8; (width as usize) * (height as usize) * 3];
+    for (dst, src) in rgb_buf.chunks_exact_mut(3).zip(image.pixels.chunks_exact(4)) {
+        dst[0] = src[2];
+        dst[1] = src[1];
+        dst[2] = src[0];
     }
+    let mut rgb = RgbImage::from_raw(width, height, rgb_buf)
+        .ok_or_else(|| RpcError::new("encode_failed", "Captured buffer size mismatch."))?;
     let longest = rgb.width().max(rgb.height());
     if longest > max_edge && max_edge > 0 {
         let scale = max_edge as f64 / longest as f64;
@@ -180,7 +186,7 @@ fn encode(image: Bgra, max_edge: u32, format: &str, quality: u8) -> Result<(Stri
         let height = ((rgb.height() as f64 * scale).round() as u32).max(1);
         rgb = image::imageops::resize(&rgb, width, height, FilterType::Triangle);
     }
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(64 * 1024);
     let mime = match format {
         "png" => {
             rgb.write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)

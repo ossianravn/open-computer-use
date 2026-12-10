@@ -175,7 +175,8 @@ impl Var {
             (inner.vt == VT_R8).then(|| inner.Anonymous.dblVal)
         }
     }
-    fn int_array(&self) -> Option<Vec<i32>> {
+    fn format_int_array(&self) -> Option<String> {
+        use std::fmt::Write;
         unsafe {
             let inner = &self.0.Anonymous.Anonymous;
             if inner.vt.0 != (VT_ARRAY.0 | VT_I4.0) {
@@ -187,10 +188,18 @@ impl Var {
             }
             let count = (*array).rgsabound[0].cElements as usize;
             let data = (*array).pvData as *const i32;
-            if data.is_null() {
+            if count == 0 || data.is_null() {
                 return None;
             }
-            Some(std::slice::from_raw_parts(data, count).to_vec())
+            let slice = std::slice::from_raw_parts(data, count);
+            let mut out = String::with_capacity(count * 6);
+            for (index, &value) in slice.iter().enumerate() {
+                if index > 0 {
+                    out.push('.');
+                }
+                let _ = write!(out, "{value}");
+            }
+            Some(out)
         }
     }
     fn string(&self) -> Option<String> {
@@ -257,6 +266,9 @@ pub fn role_name(control_type: UIA_CONTROLTYPE_ID) -> &'static str {
 }
 
 fn truncate(mut text: String, max_chars: usize) -> String {
+    if text.len() <= max_chars {
+        return text;
+    }
     if let Some((index, _)) = text.char_indices().nth(max_chars) {
         text.truncate(index);
         text.push('…');
@@ -273,10 +285,12 @@ fn describe(element: &IUIAutomationElement, id: usize, parent: i64, depth: u32, 
         if has(UIA_IsInvokePatternAvailablePropertyId) {
             actions.push("invoke");
         }
-        if has(UIA_IsTogglePatternAvailablePropertyId) {
+        let toggleable = has(UIA_IsTogglePatternAvailablePropertyId);
+        if toggleable {
             actions.push("toggle");
         }
-        if has(UIA_IsSelectionItemPatternAvailablePropertyId) {
+        let selectable = has(UIA_IsSelectionItemPatternAvailablePropertyId);
+        if selectable {
             actions.push("select");
         }
         let expandable = has(UIA_IsExpandCollapsePatternAvailablePropertyId);
@@ -351,7 +365,7 @@ fn describe(element: &IUIAutomationElement, id: usize, parent: i64, depth: u32, 
             })
             .flatten();
 
-        let toggle_state = has(UIA_IsTogglePatternAvailablePropertyId)
+        let toggle_state = toggleable
             .then(|| match cached(element, UIA_ToggleToggleStatePropertyId).and_then(|v| v.i32()) {
                 Some(0) => Some("off"),
                 Some(1) => Some("on"),
@@ -360,15 +374,11 @@ fn describe(element: &IUIAutomationElement, id: usize, parent: i64, depth: u32, 
             })
             .flatten();
 
-        let selected = has(UIA_IsSelectionItemPatternAvailablePropertyId)
-            .then(|| has(UIA_SelectionItemIsSelectedPropertyId));
+        let selected = selectable.then(|| has(UIA_SelectionItemIsSelectedPropertyId));
 
         let native = element.CachedNativeWindowHandle().ok().filter(|h| !h.is_invalid()).map(hwnd_value);
 
-        let runtime_id = cached(element, UIA_RuntimeIdPropertyId)
-            .and_then(|v| v.int_array())
-            .filter(|ids| !ids.is_empty())
-            .map(|ids| ids.iter().map(i32::to_string).collect::<Vec<_>>().join("."));
+        let runtime_id = cached(element, UIA_RuntimeIdPropertyId).and_then(|v| v.format_int_array());
 
         Node {
             id,
@@ -615,10 +625,11 @@ impl Session {
         };
         let root = unsafe { self.automation.ElementFromHandleBuildCache(hwnd, request)? };
 
-        let mut nodes: Vec<Node> = Vec::new();
-        let mut elements: Vec<IUIAutomationElement> = Vec::new();
+        let mut nodes: Vec<Node> = Vec::with_capacity(128);
+        let mut elements: Vec<IUIAutomationElement> = Vec::with_capacity(128);
         let mut truncated = false;
-        let mut stack: Vec<(IUIAutomationElement, i64, u32)> = vec![(root, -1, 0)];
+        let mut stack: Vec<(IUIAutomationElement, i64, u32)> = Vec::with_capacity(64);
+        stack.push((root, -1, 0));
         while let Some((element, parent, depth)) = stack.pop() {
             if nodes.len() >= params.max_nodes {
                 truncated = true;
@@ -628,24 +639,20 @@ impl Session {
             // Offscreen elements are left out, but their children are still visited:
             // some frameworks flag containers offscreen while their content is visible.
             let include = depth == 0 || params.include_offscreen || !node.offscreen;
-            let child_parent = if include {
-                let id = node.id as i64;
-                nodes.push(node);
-                elements.push(element.clone());
-                id
-            } else {
-                parent
-            };
-            if depth >= params.max_depth {
-                continue;
-            }
-            if let Ok(children) = unsafe { element.GetCachedChildren() } {
-                let count = unsafe { children.Length() }.unwrap_or(0);
-                for index in (0..count).rev() {
-                    if let Ok(child) = unsafe { children.GetElement(index) } {
-                        stack.push((child, child_parent, depth + 1));
+            let child_parent = if include { node.id as i64 } else { parent };
+            if depth < params.max_depth {
+                if let Ok(children) = unsafe { element.GetCachedChildren() } {
+                    let count = unsafe { children.Length() }.unwrap_or(0);
+                    for index in (0..count).rev() {
+                        if let Ok(child) = unsafe { children.GetElement(index) } {
+                            stack.push((child, child_parent, depth + 1));
+                        }
                     }
                 }
+            }
+            if include {
+                nodes.push(node);
+                elements.push(element);
             }
         }
 
@@ -697,10 +704,19 @@ impl Session {
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let element = element;
-            unsafe {
-                let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+            let co_init = unsafe {
+                windows::Win32::System::Com::CoInitializeEx(
+                    None,
+                    windows::Win32::System::Com::COINIT_MULTITHREADED,
+                )
+            };
+            let outcome = perform(&element.0, &params);
+            // Release the COM proxy before uninitializing this thread's COM apartment.
+            drop(element);
+            if co_init.is_ok() {
+                unsafe { windows::Win32::System::Com::CoUninitialize() };
             }
-            let _ = sender.send(perform(&element.0, &params));
+            let _ = sender.send(outcome);
         });
         match receiver.recv_timeout(wait) {
             Ok(result) => result,
