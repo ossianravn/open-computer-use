@@ -5,8 +5,8 @@
 
 import assert from "node:assert/strict";
 import { type ChildProcess, spawn } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -41,10 +41,19 @@ before(async () => {
   const configDir = mkdtempSync(join(tmpdir(), "ocu-e2e-"));
   const configFile = join(configDir, "config.json");
   writeFileSync(configFile, JSON.stringify({ approval: "prompt" }));
+  const defaultGeminiEnv = join(homedir(), ".open-cu", "gemini.env");
+  const defaultJevEnv = join(homedir(), ".open-cu", "jev.env");
+  const env: Record<string, string> = { ...(process.env as Record<string, string>), OCU_CONFIG: configFile };
+  if (withGemini && !env.GEMINI_API_KEY && !env.GOOGLE_API_KEY && !env.OCU_GEMINI_ENV_FILE && existsSync(defaultGeminiEnv)) {
+    env.OCU_GEMINI_ENV_FILE = defaultGeminiEnv;
+  }
+  if (withJev && !env.TYPESAFE_API_KEY && !env.OCU_ENV_FILE && !env.JEV_9000_ENV_FILE && existsSync(defaultJevEnv)) {
+    env.OCU_ENV_FILE = defaultJevEnv;
+  }
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [join(root, "src", "cli.ts"), "mcp", ...(withGemini ? ["--gemini"] : withJev ? ["--jev"] : [])],
-    env: { ...process.env, OCU_CONFIG: configFile } as Record<string, string>,
+    env,
     stderr: "inherit",
   });
   client = new Client({ name: "ocu-e2e", version: "0.0.0" }, { capabilities: { elicitation: {} } });
