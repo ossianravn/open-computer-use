@@ -3,3 +3,4 @@ native/windows/target/
 native/macos/build/
 *.log
 .env
+.dev-docs/

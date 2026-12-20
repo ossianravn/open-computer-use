@@ -1,38 +1,47 @@
 # Architecture
 
 ```text
- agent (Claude Code, Codex, Cursor, …)          shell-only agent
-        │ MCP over stdio                              │ argv / stdout
-        ▼                                             ▼
- ┌──────────────────────── Node (src/) ─────────────────────────┐
- │ server.ts (MCP tools)         cli.ts (same tools, CLI)       │
- │                  └──────► computer.ts ◄──────┘               │
- │  apps.ts      resolve app/window → one window                │
- │  policy.ts    user block list, per-app approval              │
- │  state.ts     snapshot → stable element indices              │
- │  view.ts      tree → Codex-style lines, query, diff          │
- │  targets.ts   candidates + lexical scoring                   │
- │  decisions.ts provider-neutral resolution & verification     │
- │  gemini.ts    optional Google Gemini Decisions API backend   │
- │  jev.ts       optional TypeSafe Jev backend                  │
- │  providers.ts select the active decision backend             │
- │  helper.ts    NDJSON client, restarts the helper on failure  │
- └───────────────────────────┬──────────────────────────────────┘
-                             │ NDJSON over stdio
-                             ▼
- ┌──────────── ocu-win.exe (native/windows, Rust) ──────────────┐
- │ uia.rs        UI Automation snapshots and pattern actions    │
- │ input.rs      SendInput mouse/keyboard, occlusion check      │
- │ capture.rs    PrintWindow capture, DPI correction, JPEG/PNG  │
- │ guard.rs      low-level hooks: Esc stop, user-activity back-off │
- │ overlay.rs    blue screen-edge glow + "open-cu is using …" label │
- │ windows_enum.rs  window inventory, activation                │
- └──────────────────────────────────────────────────────────────┘
+ agent (Claude Code, Codex, OpenCode, Antigravity, Gemini CLI, …)   shell-only agent
+         │ MCP over stdio (16 tools, annotations, receipts)             │ argv / stdout
+         ▼                                                              ▼
+ ┌──────────────────────────────── Node (src/) ─────────────────────────────────┐
+ │ server.ts     16 MCP tools, ToolAnnotations, structuredContent, AbortSignal  │
+ │ cli.ts        same tools via CLI, doctor --json, bench, session identities   │
+ │                        └──────────► computer.ts ◄──────────┘                 │
+ │  runtime.ts     ExecutionQueue, OperationContext, TraceRecorder, receipts    │
+ │  conditions.ts  deterministic local wait_for predicates + adaptive backoff   │
+ │  apps.ts        app/window matching, cycle-safe nested modal redirect        │
+ │  policy.ts      hot-reloaded blockedApps + per-app approval                  │
+ │  state.ts       versioned WindowState, windowGeneration, LRU IdentityMap     │
+ │  view.ts        Codex-style tree rendering, maxChars budget, untrusted fence │
+ │  targets.ts     candidates, unified ROLE_ALIASES, StructuredSelector, score  │
+ │  decisions.ts   resolveSelector, ResolutionCache, ProviderHealth, budgets    │
+ │  gemini.ts      Google Gemini Decisions API (gemini-decision-2 + visual)     │
+ │  jev.ts         TypeSafe Jev backend (budgeted retries + circuit breaker)    │
+ │  providers.ts   active provider selection + FallbackDecisionClient           │
+ │  platform.ts    WindowsPlatform, WslWindowsPlatform (WSL2), MacOSPlatform    │
+ │  helper.ts      generation-scoped ProcessSession NDJSON client               │
+ │  fs-util.ts     atomic temp-file + rename persistence                        │
+ └──────────────────────────────────────┬───────────────────────────────────────┘
+                                        │ NDJSON over stdio
+                 ┌──────────────────────┴───────────────────────┐
+                 ▼                                              ▼
+ ┌─── ocu-win.exe (native/windows, Rust) ───┐  ┌── ocu-mac (native/macos, Swift) ──┐
+ │ Also launched from WSL2 via WSL interop  │  │ macOS 14+ universal (arm64/x86_64)│
+ │ uia.rs          cached/scoped UIA + pool │  │ Accessibility.swift  AX tree/acts │
+ │ input.rs        SendInput, mutex, clipb. │  │ Input.swift          CGEvent      │
+ │ capture.rs      PrintWindow, region crop │  │ Capture.swift        SCK capture  │
+ │ guard.rs        LL hooks: Esc + back-off │  │ InputGuard (tap)     Esc + back-off│
+ │ overlay.rs      layered glow + pill      │  │ Overlay.swift        NSPanel glow │
+ │ windows_enum.rs inventory, windowAction  │  │ Windows.swift + Applications.swift│
+ │ build.rs        FNV-1a OCU_SOURCE_HASH   │  │                                   │
+ └──────────────────────────────────────────┘  └───────────────────────────────────┘
 ```
 
-Everything above the helper is platform-neutral. A macOS or Linux port is a new helper
-that speaks the same protocol, plus a `Platform` entry in `src/platform.ts` for app
-launching and the installed-app list.
+Everything above the helper protocol is platform-neutral. Platform adapters live in
+`src/platform.ts`: `WindowsPlatform`, `WslWindowsPlatform` (detecting WSL2 and running
+`ocu-win.exe` plus `powershell.exe`/`explorer.exe` across WSL interop with `WSLENV`), and
+`MacOSPlatform` (running `ocu-mac` on macOS 14+).
 
 ## Helper protocol
 
@@ -41,56 +50,105 @@ One JSON object per line in each direction:
 ```text
 → {"id": 7, "method": "snapshot", "params": {"hwnd": 4851676}}
 ← {"id": 7, "result": {"snapshotId": 12, "window": {…}, "nodes": [...], "truncated": false, "elapsedMs": 47}}
-← {"id": 8, "error": {"code": "element_unavailable", "message": "…"}}
+← {"id": 8, "error": {"code": "user_active", "message": "…", "details": {"delivery": "not_started"}}}
 ```
+
+Protocol v2 extensions are strictly additive and optional so older v1 helpers remain
+compatible (feature presence is advertised in `ping.capabilities`).
 
 | Method | Purpose |
 |---|---|
-| `ping` | Version and platform. |
-| `listWindows {includeAll?}` | Top-level windows: title, class, pid, process, frame, minimized/enabled/foreground, owner, `appWindow`, DPI. UWP frames report the hosted app's process. |
-| `snapshot {hwnd, includeOffscreen?, raw?, maxNodes?, maxDepth?}` | Depth-first nodes with role, name, value, automation id, rect, states, available actions and UIA runtime id. The helper keeps live element references for the latest snapshot of each window. |
-| `elementAction {hwnd, elementId, snapshotId?, action, …}` | `invoke`, `toggle`, `select`, `expand`, `collapse`, `setValue` (reads the value back), `focus`, `scroll`, `scrollIntoView`, `defaultAction`, `showContextMenu`, `readText`. Runs on a worker thread; reports `pending` instead of blocking when an app holds the call open (a modal dialog). |
-| `elementInfo`, `elementAtPoint`, `focusedElement` | Fresh geometry and state for physical input and diagnostics. |
-| `activateWindow`, `click`, `moveMouse`, `drag`, `scroll`, `typeText`, `pressKey` | Physical input. With `hwnd`, the window is brought to the front and the point must belong to its process. |
-| `screenshot {hwnd?, maxEdge?, format?, quality?}` | Base64 image plus `origin` and `scale` (screen = origin + image × scale). |
-| `guardStatus`, `clearStop` | The physical-input guard. |
+| `ping` | Protocol v2 provenance and capabilities: `version`, `protocolVersion` (`2` on Windows), `platform`, `arch`, `sourceHash` (64-bit FNV-1a over `Cargo.toml` + `src/*.rs` from `build.rs`), `pid`, `guardEnabled`, `capabilities[]`, and on macOS `permissions` (`accessibility`, `screenRecording`, `inputMonitoring`). |
+| `installedApps` | macOS-only discovery of installed `.app` bundles (Windows/WSL2 queries Start menu apps via PowerShell). |
+| `launchApp {id}` | macOS-only `NSWorkspace` launch by bundle id, returning `{ok: true, pid}`. |
+| `listWindows {includeAll?}` | Top-level windows: title, class, pid, `processStartTime` (for PID/HWND reuse detection), process name, exe path, macOS `bundleId`, frame, minimized/maximized/enabled/foreground, owner, `appWindow`, DPI. UWP frames report the hosted app's process. |
+| `snapshot {hwnd, maxNodes?, maxDepth?, includeOffscreen?, raw?, maxValueLength?, rootElementId?, snapshotId?, timeoutMs?}` | Depth-first accessibility snapshot with role, name, value, automation id, rect, states, available actions, and runtime id. Supports scoped subtree reads (`rootElementId` + `snapshotId`), reports `truncationReason` (`max_nodes` \| `max_depth` \| `timeout`), `visitedNodes`, `scope`, `providerMs`, and `walkMs`. |
+| `elementAction {hwnd, elementId, snapshotId?, action, …}` | `invoke`, `toggle`, `select`, `expand`, `collapse`, `setValue` (with value/range readback), `focus`, `scroll`, `scrollIntoView`, `defaultAction`, `showContextMenu`, `readText`, `addToSelection`, `removeFromSelection`. Runs on a bounded reusable MTA worker pool (Windows); returns `pending: true` + `opId` + `delivery: "pending"` instead of blocking when an app opens a modal dialog. |
+| `operationStatus {opId, waitMs?}` | Poll or wait briefly for an in-flight or recently finished native element operation in the 64-entry operation registry. |
+| `listOperations {activeOnly?}` | Inspect active or recent native operations (`state`: `pending` \| `completed` \| `failed`, timings, result or error). |
+| `elementInfo`, `elementAtPoint`, `focusedElement` | Fresh geometry, clickable point, and focus lookup (O(1) runtime-id index lookup on Windows). |
+| `activateWindow {hwnd}` | Bring a window to the foreground (checks the Esc stop guard first). |
+| `windowAction {hwnd, action, x?, y?, width?, height?}` | Native window management: `activate`, `minimize`, `maximize`, `restore`, `close`, `move`, `resize`. |
+| `clipboardGet {maxLength?}`, `clipboardSet {text}` | Read or write the OS clipboard natively (the Node server wraps read output in `<untrusted_ui_content>` boundaries). |
+| `click`, `moveMouse`, `drag`, `scroll`, `typeText`, `pressKey` | Physical input serialized via a cross-process Windows named mutex (`Local\open-cu-physical-input-v1`), with RAII held-modifier/button/cursor cleanup, foreground & occlusion checks (including transient popups), cooperative Esc interruption, `delivery` state (`not_started` \| `partial` \| `completed`), `verification` (`verified` \| `unverified` \| `unavailable`), `queueWaitMs`, and `elapsedMs`. |
+| `screenshot {hwnd?, maxEdge?, format?, quality?, region?}` | Base64 PNG/JPEG image plus `origin`, `scale` (screen = origin + image × scale), optional `region` crop, `source` (`window` \| `screen`), `fallbackReason` (`print_window_failed` \| `blank_frame`), `capturedAtMs`, `captureMs`, `encodeMs`, and `bytes`. |
+| `overlayShow {hwnd, label, idleMs?}`, `overlayHide` | Show/refresh or immediately hide the blue screen-edge glow and activity pill. |
+| `guardStatus`, `clearStop` | Physical-input guard status (`enabled`, `keyboardEnabled`, `mouseEnabled`, `lastPhysicalInputMsAgo`, `lastEscMsAgo`, `stopped`) and stop reset. |
 
-Error codes are stable strings (`element_unavailable`, `stale_snapshot`, `window_gone`,
-`point_occluded`, `input_blocked`, `stopped_by_user`, `user_active`, `timeout`, …) and
-messages are written for the model.
+Error codes are stable strings (`element_unavailable`, `element_disabled`, `stale_snapshot`,
+`window_gone`, `point_occluded`, `activation_failed`, `input_blocked`, `stopped_by_user`,
+`user_active`, `too_many_pending_operations`, `timeout`, `unsupported`, …). Structured
+`RpcError.details` carries delivery metadata (`delivery: "not_started" | "partial" | "unknown"`,
+`completedChars`, `totalChars`, `opId`) so the Node layer never replays partial physical input.
 
 ### Why these Windows choices
 
 - **One cached subtree request per snapshot.** `ElementFromHandleBuildCache` with
-  `TreeScope_Subtree` fetches every property in one cross-process round trip. The
-  default view also filters `IsOffscreen = false` inside the request, so providers like
-  Chromium skip serializing off-screen content (583 ms → 145 ms on a long article).
-- **Patterns before pixels.** Invoke, Toggle, SelectionItem, ExpandCollapse and Value
-  work on background windows and never touch the pointer.
-- **`PrintWindow(PW_RENDERFULLCONTENT)`.** It captures the window's own pixels, so
-  overlapping windows never leak in. For windows that are not DPI-aware, the crop is
-  measured in the window's own scale and the returned `scale` maps back to screen pixels.
-- **Per-monitor DPI awareness** for the helper process, so UIA rectangles, window rects,
-  `SendInput` and screenshots share one physical-pixel space.
-- **Transaction timeouts and worker threads.** A hung app costs at most a timeout; the
-  Node side restarts the helper if it stops answering.
+  `TreeScope_Subtree` fetches every property in one cross-process round trip; `rootElementId`
+  uses `BuildUpdatedCache` for fast subtree refreshes. The default view filters
+  `IsOffscreen = false` inside UIA so providers like Chromium skip off-screen content.
+- **Patterns before pixels.** Invoke, Toggle, SelectionItem, ExpandCollapse, RangeValue,
+  and Value work on background windows and never move the pointer.
+- **Cross-process input serialization & RAII safety.** Physical input acquires a named
+  mutex (`Local\open-cu-physical-input-v1`, recovering cleanly from `WAIT_ABANDONED`) and
+  guarantees modifier keys, mouse buttons, and cursor position are released on any error
+  or Esc abort.
+- **`PrintWindow(PW_RENDERFULLCONTENT)` with RAII GDI.** Captures the window's own
+  pixels without leaking overlapping windows, restores `SelectObject` before `GetDIBits`,
+  supports optional `region` cropping, and reports explicit `fallbackReason` whenever
+  screen fallback is needed.
+- **Per-monitor DPI awareness (`PER_MONITOR_AWARE_V2`)** so UIA rectangles, window rects,
+  `SendInput`, and screenshots share one physical-pixel coordinate space.
+- **Bounded MTA worker pool & operation registry.** Blocking UIA actions run on a
+  16-worker reusable MTA pool tracked in a 64-entry registry (`operationStatus` /
+  `listOperations`) rather than spawning unbounded threads.
 
-## State model
+## Helper lifecycle & runtime (`helper.ts`, `runtime.ts`, `fs-util.ts`)
 
-`WindowState` holds the latest snapshot of one window. Each element gets an **index**
-from `IdentityMap`, keyed by its UIA runtime id (or its path when the provider gives
-none). An element keeps its index across refreshes for as long as it exists; new
-elements get new numbers. Because of this:
+- **Generation-scoped helper sessions (`helper.ts`).** Each spawned helper process lives
+  in an isolated `ProcessSession` with a monotonic `generation`. Late `exit`, `error`, or
+  `stdout` events from a retired helper process can never reject calls on its replacement.
+  Broken `stdin` writes fail immediately (`helper_write_failed`); timeouts detach and
+  terminate the child (`SIGTERM`, plus 2 s `SIGKILL` on non-Windows); caller `AbortSignal`
+  cancels without killing a healthy helper.
+- **Context isolation & execution queue (`runtime.ts`).** Top-level state-reading and
+  mutating tool calls acquire a lease on `ExecutionQueue` (with `AbortSignal` support while
+  queued) and thread an explicit `OperationContext` (`operationId`, `tool`, `signal`,
+  `progress`, `trace`, optional `batch`, `helperGeneration`). There is no ambient shared
+  batch state on `Computer`. Leases release at `pending: true` boundaries so newly opened
+  modal dialogs remain immediately operable.
+- **Phase timings & structured receipts (`runtime.ts`).** `TraceRecorder` tracks
+  `queueMs`, `windowsMs`, `snapshotMs`, `resolveMs`, `deliverMs`, `waitMs`, `outcomeMs`,
+  `captureMs`, `renderMs`, `totalMs`, `helperCalls`, `snapshots`, `windowInventories`,
+  `providerCalls`, and `responseBytes`. Every action returns an `ActionReceipt` or
+  `BatchReceipt` in MCP `structuredContent` alongside text output, and optionally streams
+  NDJSON traces via `OCU_TRACE=1` or `OCU_TRACE_FILE`.
+- **Atomic file writes (`fs-util.ts`).** Config files, `.env` credential files, CLI
+  session identities, and `last-client.json` write through `writeFileAtomic` (temp file in
+  the same directory + atomic rename, with safe fallback if Windows refuses an in-place rename).
 
-- an index the agent read three actions ago still works if the element is still there;
-- a diff after an action is just the elements that really changed;
-- the CLI can persist identities in a temp file, so indices survive between invocations.
+## State model (`state.ts`)
 
-The helper addresses elements by position in its latest snapshot. `WindowState.helperIds`
-maps stable indices to those positions. When the helper reports an element as
-unavailable, the server refreshes once and retries if the same identity is still there.
+`WindowState` holds the latest snapshot of one window along with `windowGeneration`
+(`"${hwnd}:${pid}:${processStartTime ?? processName}"`), `helperGeneration`,
+`truncationReason`, `visitedNodes`, and `scope`. When a window handle is reused by a new
+process or the helper restarts, state is cleanly recreated instead of serving stale handles.
 
-## Rendering (`view.ts`)
+Each element receives a stable **index** from `IdentityMap`, keyed by its runtime id (with
+intra-snapshot duplicate disambiguation `#dup1`, `#dup2`, … or path fallback):
+
+- indices stay stable across refreshes for as long as the element exists;
+- historical dead entries are bounded by an LRU cap (`4096`), never evicting indices alive
+  in the latest snapshot;
+- diffs report only genuine changes;
+- the CLI persists session identities atomically in a temp file so indices survive across
+  CLI commands.
+
+`ScreenshotMapping` stores capture provenance (`source`, `fallbackReason`, `takenAt`,
+`dpi`, `snapshotId`, `windowGeneration`) and refuses coordinate translation if the window
+was resized, moved across DPI scales, or replaced since the capture.
+
+## Rendering & untrusted content hygiene (`view.ts`)
 
 The tree becomes Codex-style lines:
 
@@ -98,160 +156,132 @@ The tree becomes Codex-style lines:
 <index> <role> (<states>) <name>, Value: …, Description: …, Shortcut: …, Secondary Actions: …, ID: …
 ```
 
-These transforms remove structural noise without hiding anything actionable:
-
-| Transform | Example |
+| Transform | Behavior |
 |---|---|
-| Drop chrome and invisible elements | Title bars (including UWP and WinUI ones drawn as windows), scroll bars, separators, zero-size unnamed leaves. |
-| Hoist unnamed wrappers | An unnamed `Pane` or `Group` with no actions disappears; its children move up. |
-| Drop echo labels | `text Full name` before `text field Full name`; a combo box's own name repeated in its text child. |
-| Merge text runs and inline links | Web paragraphs split into many nodes become one line: `86 text … see [Personal computer](#87).` Inline links remain clickable by index and are candidates for `target`. |
-| Shorten | Field values to 200 characters, link URLs to 100. Generated ids (`view_1012`, `mwKQ`, `button1`) are hidden. |
+| Drop chrome and invisible elements | Title bars (including UWP/WinUI ones), scroll bars, separators, zero-size unnamed leaves. |
+| Hoist unnamed wrappers | Unnamed `Pane`/`Group` containers with no actions disappear; children move up. |
+| Drop echo labels | Redundant `text` labels immediately before the control they name. |
+| Merge plain text runs and inline links | Splits become one line: `86 text … see [Personal computer](#87).` Text nodes carrying `value`, `helpText`, `!enabled`, or `selected` are never merged away. |
+| Prompt-injection hygiene | `clean()` strips invisible zero-width characters (`U+200B–200F`, `U+2060–206F`, `U+FEFF`), Unicode bidi overrides/isolates (`U+202A–202E`, `U+2066–2069`), and C0/C1 controls. `fenceUntrustedText()` wraps `read_text` and `clipboard` reads in escaped `<untrusted_ui_content source="…">` tags. |
+| Budgeted views & scoping | `buildView(state, { rootIndex? })` scopes rendering to a subtree. `renderView` enforces both `maxLines` and `maxChars` (`32000` default), prioritizing focused + ancestors → interactive → remaining lines, and emits explicit view + snapshot `truncationReason` markers. Multi-term `query` filters match AND-first with an automatic OR fallback note. |
 
-`renderView` adds the header, an optional `query` filter (matching lines plus their
-ancestors), an explicit marker when lines are cut, and the focused element. `diffViews`
-compares two views by index and ignores pure focus moves; the focused element is
-reported on its own line instead. When more than 60 lines, or 60% of the view, change,
-an action returns the full state instead of the diff.
+`diffViews` compares two views by index, ignoring pure focus moves (reported on a dedicated
+line). When more than 60 lines or 60% of the view change, an action returns the full view
+instead of a diff.
 
-## Actions (`computer.ts`)
+## Local wait conditions (`conditions.ts`)
 
-Every action follows the same steps:
+`wait_for` (and `wait_for` steps inside `perform_actions`) evaluates 11 deterministic
+predicates locally with zero external model calls:
 
-1. Resolve the window (`apps.ts`). A main window disabled by a modal dialog redirects
-   to the dialog, with a note.
-2. Check the user's `blockedApps`, then approval.
-3. Refresh the state if it is more than 1.5 s old.
-4. Pick the element: `element_index`, or `target` through the resolver, or screenshot
-   coordinates mapped through the last capture (refused without a screenshot, or if the
-   window was resized since).
-5. Deliver the action. For clicks the order is: select (list, tree and tab items, radio
-   buttons) → toggle → invoke → expand/collapse → legacy default action → focus (text
-   fields) → physical click at the clickable point.
-6. Wait `settleMs`, then report the delivery method, the diff, new windows of the app
-   (dialogs), focus changes and, with `expect` and a decision model (Gemini or Jev), a verdict.
+- **Element/value/focus conditions:** `element_present`, `element_absent`,
+  `element_enabled`, `element_disabled`, `value_equals`, `value_contains`, `focused`
+  (addressable by `element_index`, `selector`, or `target`).
+- **Text conditions:** `text_contains`, `text_absent` (case-insensitive by default,
+  optional `case_sensitive`).
+- **Window conditions:** `window_opened`, `window_closed` (polled cheaply via
+  `listWindows` only, without taking snapshots).
 
-`perform_actions` runs steps against the already-approved window with a short settle
-between steps, and returns one diff against the state before the batch.
+`waitForCondition` uses adaptive backoff (`50 → 100 → 200 → 250 ms`), supports
+`AbortSignal`, emits MCP progress notifications, and aborts immediately with
+`stopped_by_user` if the user presses Esc.
+
+## Actions, smart batching & decision targeting (`computer.ts`, `decisions.ts`, `gemini.ts`, `jev.ts`)
+
+Every action runs through the same pipeline:
+
+1. **Resolve window (`apps.ts`).** Equal-score matches break ties by foreground →
+   non-minimized → Z-order. Disabled main windows follow a cycle-safe loop (up to 8 hops)
+   through nested modal dialogs to the active top dialog.
+2. **Hot-reloaded policy (`policy.ts`).** Re-reads `config.json` from disk so tightening
+   `approval`, `approvedApps`, or `blockedApps` applies immediately without restart.
+3. **Target resolution (`targets.ts`, `decisions.ts`).** Supports `element_index`,
+   deterministic 0-model `selector` (`resolveSelector`), exact role-aware names, validated
+   LRU `ResolutionCache` hits, or decision models (`gemini-decision-2` default in
+   `gemini.ts` with optional multimodal `gemini.visual`, or TypeSafe Jev in `jev.ts`, with
+   `FallbackDecisionClient` failover and lexical fallback).
+4. **Delivery.** Accessibility patterns first (select → toggle → invoke → expand/collapse
+   → default action → focus → physical click). Physical retries on `user_active` occur
+   only when `delivery === "not_started"`—partial input is never replayed.
+5. **Smart batching (`perform_actions`).** Runs steps under a single isolated
+   `BatchContext`, skipping intermediate post-step snapshots and long settles between
+   independent synchronous field edits or before `wait`/`wait_for` steps, halting
+   unconditionally on safety/fatal errors (`stopped_by_user`, `cancelled`, `window_gone`,
+   `app_blocked`, `app_not_approved`), and returning `isError: true` plus `BatchReceipt` on
+   any failed or partial batch.
+6. **Outcome check.** Waits `settleMs`, diffs state, reports new dialogs/focus, and
+   optionally checks `expect` (including screenshot-assisted verification with Gemini
+   Decision 2 when `gemini.visual` is `"auto"` or `"always"`).
 
 ## Overlay
 
 While an agent uses an app, the helper shows a blue glow around the edges of that
-window's monitor, plus a label at the top centre: "open-cu is using *App* · Esc to
-stop". This is the open counterpart of the Codex Computer Use overlay.
+window's monitor, plus a label at the top centre: `"open-cu is using <App> · Esc to stop"`.
 
-- **Trigger.** The server sends `overlayShow { hwnd, label, idleMs }` whenever a tool
-  resolves an app window (after the policy and approval checks). Every action inside
-  `perform_actions` sends it too.
-- **Lifetime.** It fades in over 180 ms and breathes gently while active (unless Windows
-  animations are off). After `idleMs` without activity (15 s by default) it fades out.
-  A physical Esc press hides it at once.
-- **Windows.** Five layered popups on their own message-loop thread: four edge strips
-  and the label. Small strips keep per-pixel-alpha bitmaps cheap even on 4K monitors.
-  Breathing changes only each window's constant alpha.
-- **Never in the way.**
-  - The windows are `WS_EX_TRANSPARENT` (click-through), `WS_EX_NOACTIVATE` and
-    topmost, and they hit-test transparent.
-  - They are excluded from screen capture (`WDA_EXCLUDEFROMCAPTURE`), so the agent's
-    screenshots never contain them.
-  - The helper leaves its own windows out of `listWindows` and the occlusion check.
-  - `OCU_OVERLAY_CAPTURE=1` makes them capturable, for documentation screenshots.
-- **Off switch.** `"overlay": false` in the config, or `OCU_OVERLAY=0`.
+- **Trigger:** `overlayShow { hwnd, label, idleMs }` on resolved app windows and batch steps.
+- **Lifetime:** fades in, gently breathes, and fades out after `idleMs` (15 s default);
+  Esc hides it immediately (`overlayHide`).
+- **Never in the way:** click-through (`WS_EX_TRANSPARENT` + `WS_EX_NOACTIVATE` on Windows;
+  nonactivating `NSPanel` on macOS), excluded from screen capture (`WDA_EXCLUDEFROMCAPTURE`
+  on Windows; excluded in ScreenCaptureKit on macOS), and omitted from `listWindows` and
+  occlusion checks. `OCU_OVERLAY_CAPTURE=1` makes it capturable for docs.
+- **Off switch:** `"overlay": false` in config or `OCU_OVERLAY=0`.
 
 ## Typing
 
-`typeText` types the way a keyboard does, because some apps get synthetic input wrong.
-WinUI apps such as Windows 11 Notepad work out a key's character from the keyboard
-state at the moment they process it, not when it was sent. Measured failures with plain
-bursts:
+`typeText` types the way a keyboard does so WinUI and complex desktop apps never drop or
+scramble characters:
 
-- Unicode packets: "abc" arrived as "ccc".
-- Shift and AltGr released early: "Æ" became "æ", "@" became "2".
-- Keys arriving faster than the app keeps up were dropped.
-
-The helper therefore:
-
-1. Maps each character through the target window's keyboard layout to a real key plus
-   Shift or AltGr (the right Alt key, not Ctrl+Alt). Unicode packets are used only for
-   characters the layout cannot type (emoji, dead-key characters such as ^ ´ ~, other
-   scripts).
-2. Groups characters by the modifiers they need. It holds those modifiers for the whole
-   group, and before changing them waits until the focused element's text shows the
-   group has landed.
-3. Sends one key at a time, a few milliseconds apart. After each key it waits for the
-   window's thread to handle a `WM_NULL` sent message, which bounds how far the app
-   can fall behind without polling the text.
-
-On the hard case (`Ærø & Østerbro, @{}[]$€ "q" 50% ~^´ é ü — 🙂`), this went from
-garbled to exact in every run. `type_text` reports characters the text did not confirm
-in time.
+1. Maps characters through the target window's keyboard layout to real keys plus Shift or
+   AltGr, falling back to Unicode packets only for layout-untypable characters (emoji,
+   dead keys, other scripts).
+2. Groups characters by modifier state and verifies each group landed before switching
+   modifiers, using truthful readback (`verified` | `unverified` | `unavailable`).
+3. Long text is split on grapheme boundaries into bounded chunks with cooperative Esc
+   checks (`<= 10 ms` polling) and `maxDurationMs`, returning exact `completedChars` /
+   `totalChars` and `delivery: "partial"` if interrupted rather than replaying.
 
 ## Policy (`policy.ts`)
 
-- **Blocks:** none built in. Only executables the user lists in `blockedApps` are
-  refused; `list_apps` shows them as `[blocked]` without their window titles.
-- **Keys and launching:** every key chord is allowed, and `launch_app` starts any
-  program, by installed name, program name or path.
-- **Approval:**
-  - `all` (the default): every app is allowed, so agents are never stopped midway.
-    `off` is an accepted older name.
-  - `prompt`: MCP elicitation where the client supports it. An explicit **Deny** is a
-    refusal; a prompt the client closes or cannot show is reported as such, not as a
-    refusal.
-  - `allowlist`: only listed apps.
+- **Blocks:** none built in. Only executables or macOS bundle IDs listed in `blockedApps`
+  are refused; `list_apps` marks them `[blocked]` without window titles.
+- **Approval:** `all` (default, `off` accepted as alias), `prompt` (MCP elicitation where
+  supported; dismissed/cancelled prompts are never treated as denials), or `allowlist`.
+  There is no MCP tool that approves apps.
+- **Input guard:** physical Esc latches a 20 s stop; physical keyboard/mouse activity
+  within 700 ms causes `user_active`. Only timestamps are stored, never keystrokes.
 
-  "Always" answers are written to the config file. Approval settings are re-read from
-  disk when an app is not yet approved, so `open-cu approve` and `open-cu approval`
-  apply without a restart. There is no tool for approving apps.
-- **Input guard (helper):** physical Esc latches a stop (20 s by default). Physical key
-  or mouse-button activity within 700 ms makes physical input fail with `user_active`.
-  The server waits and retries for about 5 s before passing that on, so a user typing
-  elsewhere only delays the agent. Synthetic input carries the injected flag and is
-  ignored.
+## WSL2 interop (`platform.ts`)
+
+When Node runs on Linux inside WSL2 (`isWsl()` checks `WSL_DISTRO_NAME`, `WSL_INTEROP`,
+and `/proc/version`), `selectPlatform()` instantiates `WslWindowsPlatform`:
+
+- verifies `/proc/sys/fs/binfmt_misc/WSLInterop` (or `WSL_INTEROP`) is active and that
+  `native/windows/bin/ocu-win.exe` is executable;
+- forwards every `OCU_*` environment variable to Windows child processes via `WSLENV`;
+- runs `ocu-win.exe`, `powershell.exe`, and `explorer.exe` with `cwd: "/mnt/c"` and
+  canonical `/mnt/c/Windows/...` path fallbacks to avoid UNC path warnings.
 
 ## macOS helper
 
-`native/macos/Sources/` implements the same NDJSON protocol in Swift using public
-macOS APIs. `npm run build:native` on macOS produces an ad-hoc-signed universal
-`native/macos/bin/ocu-mac` (arm64 and x86_64, macOS 14+). The TypeScript platform
-adapter selects it on Darwin; `OCU_MACOS_HELPER` can point to a development build.
+`native/macos/Sources/` implements the NDJSON helper protocol in Swift using public macOS
+APIs (`AXUIElement`, `CGEvent`, `ScreenCaptureKit`, `NSWorkspace`, `NSPanel`).
+`npm run build:native` on macOS produces an ad-hoc-signed universal `native/macos/bin/ocu-mac`
+(`arm64` + `x86_64`, macOS 14+). `OCU_MACOS_HELPER` can point to a local build.
 
-- **Windows and ownership:** Core Graphics supplies window IDs and frames;
-  NSRunningApplication supplies the executable and bundle identity. Public AX APIs
-  do not provide a CGWindowID, so the helper matches AX windows within the owning
-  process by frame and title and refuses ambiguous matches. Physical input requires
-  the requested window to become foreground and hit testing to resolve to that
-  window. Window IDs retain the protocol's `hwnd` field name.
-- **Accessibility:** AX roles map to the existing wire roles, preserving the rendered
-  text grammar. Native AX actions are preferred to mouse input. Each window retains
-  its latest AX elements, with snapshot IDs checked before actions. AX element hashes
-  and process IDs provide identities across snapshots. Secure fields omit their values
-  (macOS hides them) but can be focused, set and typed into like any field. Modal AXPress calls return `pending` while the worker
-  finishes; the input guard remains responsive on the main run loop.
-- **Coordinates and screenshots:** macOS AX and CGEvent use top-left global display
-  points. ScreenCaptureKit captures the selected window independently of overlapping
-  windows, with shadows removed. `scale` is display points per image pixel, so Retina
-  captures and downscaling use the existing screenshot coordinate mapping. A full
-  screen capture means the main display and excludes the helper's overlay windows.
-- **Keyboard and guard:** CGEvent Unicode packets enter text; shortcuts use native
-  virtual key codes and explicit modifier press/release events. `cmd` is Command,
-  while `ctrl` remains Control. A listen-only event tap keeps timestamps for user
-  activity and Esc, ignoring the helper's tagged synthetic events. All actions fail
-  closed if this guard is unavailable. Physical Esc stops actions for 20 seconds;
-  recent physical input causes the same `user_active` retry behavior as Windows.
-- **Permissions:** `ping` reports Accessibility, Screen Recording and Input Monitoring
-  preflight status. AX reads require Accessibility; captures require Screen Recording.
-  Missing grants produce actionable errors. Neither the helper nor the MCP tools
-  can grant permissions. `blockedApps` matches process names and macOS bundle IDs.
-- **Overlay:** nonactivating, click-through NSPanel strips outline the target display
-  with a usage label. A main-thread timer hides it after inactivity; Esc hides it
-  immediately. The helper's own windows never appear in app listings or captures.
-- **Applications:** the macOS adapter uses two additional helper methods,
-  `installedApps` and `launchApp`. They enumerate app bundles in the system and user
-  Applications directories, plus running app bundles elsewhere, and use NSWorkspace
-  to launch a selected bundle. There
-  is no shell or script fallback. The server checks the selected bundle's actual
-  executable and bundle ID before launch, including fuzzy-name matches.
+- **Windows & ownership:** Core Graphics window IDs paired with `NSRunningApplication`
+  process/bundle identities and frame/title-matched AX windows.
+- **Accessibility & guard:** native AX actions preferred over mouse input; listen-only
+  event tap enforces the Esc stop guard (actions fail closed if the guard cannot start);
+  `ping` reports `accessibility`, `screenRecording`, and `inputMonitoring` preflight status.
+- **Screenshots & overlay:** ScreenCaptureKit captures windows independently of overlapping
+  windows (`scale` = display points per image pixel); nonactivating click-through `NSPanel`
+  strips render the overlay.
+- **Protocol v2 status:** the shipped `ocu-mac` binary currently implements protocol v1
+  (`installedApps`, `launchApp`, `snapshot`, `elementAction`, physical input, screenshots,
+  overlay, guard); protocol v2 helper additions (`windowAction`, `clipboard*`, `operationStatus`,
+  scoped `snapshot`, `region` capture) degrade cleanly on Node and will be compiled into
+  `ocu-mac` on a Mac host.
 
 API references: [AXIsProcessTrusted](https://developer.apple.com/documentation/applicationservices/1460720-axisprocesstrusted),
 [CGEvent](https://developer.apple.com/documentation/coregraphics/cgevent),

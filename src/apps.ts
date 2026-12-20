@@ -2,6 +2,7 @@
 
 import { ToolError } from "./errors.ts";
 import type { WindowInfo } from "./protocol.ts";
+import { clean } from "./view.ts";
 
 /** Everyday names for common apps, mapped to their executables. */
 const ALIASES: Record<string, string> = {
@@ -41,6 +42,8 @@ const MACOS_ALIASES: Record<string, string> = {
   teams: "MSTeams", code: "Code", vscode: "Code", "vs code": "Code", "visual studio code": "Code",
   settings: "System Settings", calculator: "Calculator", "docker desktop": "Docker Desktop",
 };
+
+const MAX_MODAL_HOPS = 8;
 
 function stripExe(name: string): string {
   return name.toLowerCase().replace(/\.exe$/, "");
@@ -82,8 +85,9 @@ export type Resolved = { window: WindowInfo; note?: string; others: WindowInfo[]
 
 /**
  * Pick the window for `app` (and optional `window` id). `all` must include dialogs and
- * other owned windows. When the best match is blocked by a modal dialog, the dialog is
- * returned instead, because that is where input goes.
+ * other owned windows. When the best match is blocked by one or more nested modal
+ * dialogs, follows the owned dialog chain (cycle-safe, max 8 hops) to the active top
+ * dialog, because that is where input goes.
  */
 export function resolveWindow(all: WindowInfo[], appWindows: WindowInfo[], app: string | undefined, windowId?: number): Resolved {
   let window: WindowInfo | undefined;
@@ -98,7 +102,13 @@ export function resolveWindow(all: WindowInfo[], appWindows: WindowInfo[], app: 
     const ranked = appWindows
       .map((candidate, order) => ({ candidate, order, score: matchScore(candidate, app) }))
       .filter((entry) => entry.score > 0)
-      .sort((a, b) => b.score - a.score || a.order - b.order);
+      .sort(
+        (a, b) =>
+          b.score - a.score ||
+          Number(b.candidate.foreground) - Number(a.candidate.foreground) ||
+          Number(!b.candidate.minimized) - Number(!a.candidate.minimized) ||
+          a.order - b.order,
+      );
     window = ranked[0]?.candidate;
     if (!window) {
       throw new ToolError(
@@ -109,13 +119,52 @@ export function resolveWindow(all: WindowInfo[], appWindows: WindowInfo[], app: 
   }
 
   let note: string | undefined;
-  if (!window.enabled) {
-    const dialog = all.find((candidate) => candidate.owner === window!.hwnd && candidate.enabled && !candidate.minimized);
-    if (dialog) {
-      note = `A dialog ("${dialog.title}") is blocking ${window.title ? `"${window.title}"` : "the window"}; using the dialog (window ${dialog.hwnd}).`;
-      window = dialog;
-    }
+  const initial = window;
+  const visited = new Set<number>([initial.hwnd]);
+  const chain: WindowInfo[] = [];
+  let hops = 0;
+
+  while (!window.enabled && hops < MAX_MODAL_HOPS) {
+    const owned = all.filter(
+      (candidate) => candidate.owner === window!.hwnd && !candidate.minimized && !visited.has(candidate.hwnd),
+    );
+    if (!owned.length) break;
+
+    const hasNextOwned = (hwnd: number) =>
+      all.some((other) => other.owner === hwnd && !other.minimized && !visited.has(other.hwnd));
+
+    const next =
+      owned
+        .filter((candidate) => candidate.enabled)
+        .sort((a, b) => Number(b.foreground) - Number(a.foreground))[0] ??
+      owned
+        .filter((candidate) => hasNextOwned(candidate.hwnd))
+        .sort((a, b) => Number(b.foreground) - Number(a.foreground))[0];
+
+    if (!next) break;
+    visited.add(next.hwnd);
+    chain.push(next);
+    window = next;
+    hops += 1;
   }
+
+  if (chain.length > 0 && window.enabled) {
+    const topDialog = chain[chain.length - 1]!;
+    const dialogTitle = clean(topDialog.title, 120);
+    const ownerTitle = clean(initial.title, 120);
+    const intermediate =
+      chain.length > 1
+        ? ` (via ${chain
+            .slice(0, -1)
+            .map((d) => `"${clean(d.title, 60)}"`)
+            .join(" -> ")})`
+        : "";
+    note = `A dialog ("${dialogTitle}") is blocking ${ownerTitle ? `"${ownerTitle}"` : "the window"}${intermediate}; using the dialog (window ${topDialog.hwnd}).`;
+  } else if (chain.length > 0 && !window.enabled) {
+    // Only redirect when a chain actually leads to an active (enabled) dialog; avoid landing on a dead cycle.
+    window = initial;
+  }
+
   const chosen = window;
   const others = all.filter((candidate) => candidate.pid === chosen.pid && candidate.hwnd !== chosen.hwnd && candidate.title);
   return note ? { window: chosen, note, others } : { window: chosen, others };

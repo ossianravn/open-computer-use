@@ -1,7 +1,7 @@
 {
   "name": "open-cu",
   "version": "0.2.2",
-  "description": "Operate Windows and macOS desktop apps from your agent through their accessibility tree, with optional TypeSafe Jev targeting.",
+  "description": "Operate Windows, macOS, and WSL2 desktop apps from your agent through their accessibility tree, with optional Gemini Decision 2 or TypeSafe Jev targeting.",
   "mcpServers": {
     "open-cu": {
       "command": "node",

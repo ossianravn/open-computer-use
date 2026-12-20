@@ -1,6 +1,7 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { writeFileAtomic } from "./fs-util.ts";
 
 /**
  * How apps get approved. Only apps the user lists in blockedApps are refused, in every mode.
@@ -17,8 +18,14 @@ export function parseApprovalMode(value: string | undefined): ApprovalMode | und
   if (mode === "off") return "all";
   return APPROVAL_MODES.find((known) => known === mode);
 }
+
 export type ScreenshotMode = "auto" | "always" | "never";
 export type DecisionProvider = "jev" | "gemini";
+export type GeminiVisualMode = "off" | "auto" | "always";
+export type ImageResolution = "low" | "medium" | "high" | "ultra_high";
+
+export const GEMINI_VISUAL_MODES: readonly GeminiVisualMode[] = ["off", "auto", "always"];
+export const IMAGE_RESOLUTIONS: readonly ImageResolution[] = ["low", "medium", "high", "ultra_high"];
 
 export type DecisionSettings = {
   /** Use this provider to resolve `target` descriptions and check `expect` outcomes. */
@@ -33,10 +40,28 @@ export type DecisionSettings = {
   /** Most candidates sent in one Choice (up to 254; the APIs allow 255 options including "none"). */
   maxCandidates: number;
   timeoutMs: number;
+  /** Minimum Noul probability to confirm a vague target intends a destructive action. */
+  destructiveThreshold?: number;
+  /** Minimum Noul probability for `expect` to report "met". */
+  expectMetThreshold?: number;
+  /** Maximum Noul probability for `expect` to report "not met". */
+  expectNotMetThreshold?: number;
+  /** Shared deadline across target resolution, destructive confirmation, and expect checks in one tool call. */
+  transactionBudgetMs?: number;
 };
 
 export type JevSettings = DecisionSettings;
-export type GeminiSettings = DecisionSettings;
+export type GeminiSettings = DecisionSettings & {
+  /**
+   * Optional multimodal image input for Gemini Decision 2:
+   * - off (default): text-only accessibility payloads; screenshots are never sent to Gemini.
+   * - auto: attach a window screenshot on empty-diff / unclear `expect` checks and ambiguous target picks.
+   * - always: attach a window screenshot to `expect` checks and ambiguous picks.
+   */
+  visual?: GeminiVisualMode;
+  /** Media resolution for Gemini Decision 2 image blocks (default "medium"). */
+  imageResolution?: ImageResolution;
+};
 
 export type Config = {
   approval: ApprovalMode;
@@ -49,6 +74,8 @@ export type Config = {
   screenshotMaxEdge: number;
   /** Most accessibility lines rendered in one state. */
   maxStateLines: number;
+  /** Maximum characters rendered in one state view (guards token growth on dense trees). */
+  maxStateChars: number;
   /** Wait after an action before reading the new state. */
   settleMs: number;
   /** Show a blue screen-edge glow and label while the agent uses the computer. */
@@ -66,6 +93,7 @@ export const DEFAULT_CONFIG: Config = {
   screenshots: "auto",
   screenshotMaxEdge: 1366,
   maxStateLines: 600,
+  maxStateChars: 32_000,
   settleMs: 200,
   overlay: true,
   overlayIdleMs: 15_000,
@@ -75,13 +103,23 @@ export const DEFAULT_CONFIG: Config = {
     minPresence: 0.5,
     maxCandidates: 120,
     timeoutMs: 4000,
+    destructiveThreshold: 0.8,
+    expectMetThreshold: 0.75,
+    expectNotMetThreshold: 0.25,
+    transactionBudgetMs: 8000,
   },
   gemini: {
     enabled: false,
     minConfidence: 0.5,
     minPresence: 0.5,
-    maxCandidates: 120,
+    maxCandidates: 200,
     timeoutMs: 5000,
+    destructiveThreshold: 0.8,
+    expectMetThreshold: 0.75,
+    expectNotMetThreshold: 0.25,
+    transactionBudgetMs: 8000,
+    visual: "off",
+    imageResolution: "medium",
   },
 };
 
@@ -128,6 +166,8 @@ export function loadConfig(overrides: { jev?: boolean; gemini?: boolean } = {}):
   if (screenshots && ["auto", "always", "never"].includes(screenshots)) config.screenshots = screenshots;
   const overlay = envFlag("OCU_OVERLAY");
   if (overlay !== undefined) config.overlay = overlay;
+  const maxStateChars = Number(process.env.OCU_MAX_STATE_CHARS);
+  if (Number.isFinite(maxStateChars) && maxStateChars >= 1000) config.maxStateChars = Math.floor(maxStateChars);
 
   const provider = process.env.OCU_DECISIONS?.trim().toLowerCase();
   if (provider === "gemini") {
@@ -162,6 +202,12 @@ export function loadConfig(overrides: { jev?: boolean; gemini?: boolean } = {}):
 
   if (process.env.OCU_JEV_MODEL) config.jev.model = process.env.OCU_JEV_MODEL;
   if (process.env.OCU_GEMINI_MODEL) config.gemini.model = process.env.OCU_GEMINI_MODEL;
+
+  const visual = process.env.OCU_GEMINI_VISUAL?.trim().toLowerCase() as GeminiVisualMode | undefined;
+  if (visual && GEMINI_VISUAL_MODES.includes(visual)) config.gemini.visual = visual;
+  const resolution = process.env.OCU_GEMINI_IMAGE_RESOLUTION?.trim().toLowerCase() as ImageResolution | undefined;
+  if (resolution && IMAGE_RESOLUTIONS.includes(resolution)) config.gemini.imageResolution = resolution;
+
   return config;
 }
 
@@ -169,8 +215,7 @@ export function loadConfig(overrides: { jev?: boolean; gemini?: boolean } = {}):
 function updateConfigFile(change: (file: Partial<Config>) => Partial<Config>): void {
   const path = configPath();
   const file = change(readFileConfig(path));
-  mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, `${JSON.stringify(file, null, 2)}\n`);
+  writeFileAtomic(path, `${JSON.stringify(file, null, 2)}\n`);
 }
 
 export function updateApprovedApps(change: (apps: string[]) => string[]): string[] {

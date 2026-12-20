@@ -18,6 +18,11 @@ export type View = {
   focusedLine: string | undefined;
 };
 
+export type BuildViewOptions = {
+  /** Optional stable element index to scope the rendered view to that node's subtree. */
+  rootIndex?: number | undefined;
+};
+
 const ROLE_LABELS: Record<string, string> = {
   Button: "button",
   Calendar: "calendar",
@@ -71,16 +76,48 @@ const MAX_FIELD = 200;
 const MAX_LINK_VALUE = 100;
 const MAX_MERGED_TEXT = 600;
 
+/**
+ * Invisible zero-width characters, Unicode bidi overrides/isolates, and non-whitespace
+ * C0/C1 control characters (preserving \t, \n, \v, \f, \r for whitespace collapsing or
+ * multiline text preservation).
+ */
+const INVISIBLE_AND_CONTROL_RE =
+  /[\u0000-\u0008\u000E-\u001F\u007F-\u009F\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g;
+
+function stripInvisible(text: string): string {
+  return text.replace(INVISIBLE_AND_CONTROL_RE, "");
+}
+
 export function clean(text: string | undefined, max = MAX_FIELD): string {
   if (!text) return "";
-  const flat = text.replace(/\s+/g, " ").trim();
-  return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
+  const flat = stripInvisible(text).replace(/\s+/g, " ").trim();
+  if (flat.length <= max) return flat;
+  return max <= 1 ? flat.slice(0, max) : `${flat.slice(0, max - 1)}…`;
+}
+
+/**
+ * Wrap untrusted application, clipboard, or document text in explicit prompt-injection
+ * boundaries, stripping invisible/bidi/control characters and escaping any embedded
+ * `<untrusted_ui_content>` / `</untrusted_ui_content>` tags inside `text`.
+ */
+export function fenceUntrustedText(label: string, text: string): string {
+  const safeLabel = (stripInvisible(label).replace(/\s+/g, " ").trim() || "app")
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+  const safeText = stripInvisible(text).replace(
+    /<\s*(\/?)\s*(untrusted_ui_content)\b([^>]*)>/gi,
+    "&lt;$1$2$3&gt;",
+  );
+  if (!safeText) return `<untrusted_ui_content source="${safeLabel}"></untrusted_ui_content>`;
+  return `<untrusted_ui_content source="${safeLabel}">\n${safeText}\n</untrusted_ui_content>`;
 }
 
 export function roleLabel(node: StateNode): string {
   // Localized names follow the OS language, so only use them where the control type
   // says nothing (Custom), or for web headings.
-  const localized = node.localizedRole?.trim().toLowerCase();
+  const localized = clean(node.localizedRole, 32).toLowerCase();
   if (localized && localized.length <= 24) {
     if (node.role === "Custom") return localized;
     if (node.role === "Text" && localized.includes("heading")) return "heading";
@@ -115,8 +152,8 @@ export function secondaryActions(node: StateNode): string[] {
 }
 
 function meaningfulId(node: StateNode): string | undefined {
-  const id = node.automationId?.trim();
-  if (!id || id.length > 48 || id === node.name) return undefined;
+  const id = node.automationId ? stripInvisible(node.automationId).trim() : "";
+  if (!id || id.length > 48 || id === clean(node.name)) return undefined;
   if (/^[\d\s:._-]*$/.test(id) || /^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(id)) return undefined;
   // Generated ids carry no meaning (Chromium views, React, numbered wrappers).
   if (/^(view_|mw)[\w-]*$|^:r[\w]*:$|^[a-z]+[_-]?\d+$/i.test(id) && !/[a-z]{3,}[_-][a-z]{3,}/i.test(id)) return undefined;
@@ -135,7 +172,8 @@ export function renderLine(node: StateNode, nameOverride?: string): string {
   if (node.range && !value) extras.push(`Value: ${node.range.value} (${node.range.min}–${node.range.max})`);
   const help = clean(node.helpText);
   if (help && help !== name) extras.push(`Description: ${help}`);
-  if (node.accelerator) extras.push(`Shortcut: ${node.accelerator}`);
+  const shortcut = clean(node.accelerator);
+  if (shortcut) extras.push(`Shortcut: ${shortcut}`);
   const secondary = secondaryActions(node);
   if (secondary.length) extras.push(`Secondary Actions: ${secondary.join(", ")}`);
   const id = meaningfulId(node);
@@ -169,8 +207,16 @@ function dispose(node: StateNode, parent: StateNode | undefined, next: StateNode
 
 function isPlainText(node: StateNode): boolean {
   return (
-    node.role === "Text" && node.children.length === 0 && !isInteractive(node) && !node.focused &&
-    !!clean(node.name) && !meaningfulId(node)
+    node.role === "Text" &&
+    node.children.length === 0 &&
+    !isInteractive(node) &&
+    !node.focused &&
+    node.enabled &&
+    !node.selected &&
+    !clean(node.value) &&
+    !clean(node.helpText) &&
+    !!clean(node.name) &&
+    !meaningfulId(node)
   );
 }
 
@@ -253,26 +299,50 @@ function walk(node: StateNode, depth: number, lines: ViewLine[]): void {
 }
 
 export function windowHeader(state: WindowState): string {
-  const app = state.window.processName.replace(/\.exe$/i, "") || "unknown app";
+  const app = clean(state.window.processName.replace(/\.exe$/i, ""), 80) || "unknown app";
   return `Window: "${clean(state.window.title, 120)}", App: ${app} (pid ${state.window.pid}, window ${state.hwnd}).`;
 }
 
-export function buildView(state: WindowState): View {
+export function buildView(state: WindowState, options?: BuildViewOptions): View {
   const lines: ViewLine[] = [];
-  if (state.root) walk(state.root, 0, lines);
+  const rootIndex = options?.rootIndex;
+  let subroot: StateNode | undefined;
+
+  if (rootIndex !== undefined) {
+    subroot = state.byIndex.get(rootIndex);
+    if (subroot) {
+      if (subroot === state.root) {
+        walk(subroot, 0, lines);
+      } else {
+        lines.push({ index: subroot.index, depth: 0, text: renderLine(subroot), node: subroot });
+        walk(subroot, 1, lines);
+      }
+    }
+  } else if (state.root) {
+    walk(state.root, 0, lines);
+  }
+
   const byIndex = new Map(lines.map((line) => [line.index, line.text]));
   const focused = state.focused;
-  const focusedLine = focused && focused !== state.root ? (byIndex.get(focused.index) ?? renderLine(focused)) : undefined;
+  const focusedInScope =
+    focused !== undefined &&
+    focused !== state.root &&
+    (rootIndex === undefined || (subroot !== undefined && (focused === subroot || state.ancestors(focused).includes(subroot))));
+  const focusedLine = focusedInScope ? (byIndex.get(focused.index) ?? renderLine(focused)) : undefined;
   return { header: windowHeader(state), lines, byIndex, focusedLine };
 }
 
-export type RenderOptions = { maxLines: number; query?: string | undefined };
+export type RenderOptions = {
+  maxLines: number;
+  maxChars?: number | undefined;
+  query?: string | undefined;
+};
 
 const SINGLE_MEANINGFUL = /^(\d|\p{Script=Han}|\p{Script=Hiragana}|\p{Script=Katakana}|\p{Script=Hangul})$/u;
 
 /** Words of a query, lower-cased; keeps digits and CJK characters, and falls back if all tokens are 1 char. */
 export function queryTerms(query: string): string[] {
-  const tokens = query
+  const tokens = clean(query, 500)
     .toLowerCase()
     .split(/[^\p{L}\p{N}@._-]+/u)
     .filter((term) => term.length > 0);
@@ -280,43 +350,164 @@ export function queryTerms(query: string): string[] {
   return meaningful.length ? meaningful : tokens;
 }
 
+function ancestorPositionsOf(lines: readonly ViewLine[], position: number): number[] {
+  const ancestors: number[] = [];
+  let depth = lines[position]!.depth;
+  for (let back = position - 1; back >= 0 && depth > 0; back--) {
+    if (lines[back]!.depth < depth) {
+      ancestors.push(back);
+      depth = lines[back]!.depth;
+    }
+  }
+  return ancestors;
+}
+
+function collectQueryPositions(
+  lines: readonly ViewLine[],
+  matcher: (haystack: string) => boolean,
+): Set<number> {
+  const keep = new Set<number>();
+  lines.forEach((line, position) => {
+    const haystack = line.text.toLowerCase();
+    if (!matcher(haystack)) return;
+    keep.add(position);
+    for (const ancestor of ancestorPositionsOf(lines, position)) keep.add(ancestor);
+  });
+  return keep;
+}
+
+function snapshotTruncationNote(state: WindowState): string | undefined {
+  if (!state.truncated) return undefined;
+  const reason = state.truncationReason ? ` (${state.truncationReason})` : "";
+  const visited = state.visitedNodes !== undefined ? ` after visiting ${state.visitedNodes} nodes` : "";
+  return `(Snapshot truncated${reason}${visited}: the app's accessibility tree was larger than the snapshot limit; some elements are missing.)`;
+}
+
 export function renderView(view: View, state: WindowState, options: RenderOptions): string {
   let lines = view.lines;
   let note = "";
   if (options.query?.trim()) {
-    const terms = queryTerms(options.query);
-    const keep = new Set<number>();
-    lines.forEach((line, position) => {
-      const haystack = line.text.toLowerCase();
-      if (!terms.some((term) => haystack.includes(term))) return;
-      keep.add(position);
-      // Keep the enclosing lines so matches stay in context.
-      let depth = line.depth;
-      for (let back = position - 1; back >= 0 && depth > 0; back--) {
-        if (lines[back]!.depth < depth) {
-          keep.add(back);
-          depth = lines[back]!.depth;
+    const queryText = clean(options.query, 200);
+    const terms = queryTerms(queryText);
+    const totalBeforeQuery = lines.length;
+    let keep: Set<number>;
+    let fellBackToOr = false;
+
+    if (terms.length === 0) {
+      const needle = queryText.toLowerCase();
+      keep = collectQueryPositions(lines, (haystack) => haystack.includes(needle));
+    } else if (terms.length === 1) {
+      const only = terms[0]!;
+      keep = collectQueryPositions(lines, (haystack) => haystack.includes(only));
+    } else {
+      keep = collectQueryPositions(lines, (haystack) => terms.every((term) => haystack.includes(term)));
+      if (keep.size === 0) {
+        const orKeep = collectQueryPositions(lines, (haystack) => terms.some((term) => haystack.includes(term)));
+        if (orKeep.size > 0) {
+          keep = orKeep;
+          fellBackToOr = true;
         }
       }
-    });
-    const matched = lines.length;
+    }
+
     lines = lines.filter((_, position) => keep.has(position));
-    note = `Showing ${lines.length} of ${matched} lines that match "${options.query.trim()}".`;
+    note = fellBackToOr
+      ? `Showing ${lines.length} of ${totalBeforeQuery} lines matching any term of "${queryText}" (no line matched all terms).`
+      : `Showing ${lines.length} of ${totalBeforeQuery} lines that match "${queryText}".`;
   }
+
+  const formatted = lines.map((line) => `${"\t".repeat(line.depth)}${line.text}`);
+  const snapshotNote = snapshotTruncationNote(state);
+  const emptyNote = !view.lines.length
+    ? "(No accessibility elements. The app may draw its own UI; use a screenshot and coordinates.)"
+    : undefined;
+  const focusedFooter = view.focusedLine ? `The focused element is: ${view.focusedLine}` : undefined;
+
+  const prefixParts = [view.header, ...(note ? [note] : [])];
+  const suffixParts = [
+    ...(snapshotNote ? [snapshotNote] : []),
+    ...(emptyNote ? [emptyNote] : []),
+    ...(focusedFooter ? [focusedFooter] : []),
+  ];
+
+  const maxLines = Math.max(0, options.maxLines);
+  const maxChars = options.maxChars !== undefined ? Math.max(0, options.maxChars) : undefined;
+
+  const fullLength = [...prefixParts, ...formatted, ...suffixParts].join("\n").length;
+  const exceedsLines = lines.length > maxLines;
+  const exceedsChars = maxChars !== undefined && fullLength > maxChars;
+
+  let renderedLines = formatted;
   let omitted = 0;
-  if (lines.length > options.maxLines) {
-    omitted = lines.length - options.maxLines;
-    lines = lines.slice(0, options.maxLines);
+  let truncationLine: string | undefined;
+
+  if (exceedsLines || exceedsChars) {
+    // Build marker first to reserve exact characters when enforcing maxChars.
+    const makeMarker = (count: number) => {
+      const reason =
+        exceedsLines && exceedsChars
+          ? ` (line and maxChars=${maxChars} budget reached)`
+          : exceedsChars
+            ? ` (maxChars=${maxChars} budget reached)`
+            : "";
+      return `… ${count} more lines not shown${reason}. Narrow the view with get_app_state(query=…) or use find_element.`;
+    };
+
+    const worstCaseMarker = makeMarker(lines.length);
+    const fixedParts = [...prefixParts, worstCaseMarker, ...suffixParts];
+    const fixedChars = fixedParts.join("\n").length;
+    // Reserve 1 extra newline between body and surrounding sections when at least 1 body line is included.
+    const bodyCharBudget = maxChars !== undefined ? Math.max(0, maxChars - fixedChars - 1) : undefined;
+
+    // Prioritize: (1) focused line + its ancestors, (2) interactive lines, (3) remaining lines.
+    const tier1: number[] = [];
+    const tier1Set = new Set<number>();
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i]!;
+      if (line.node.focused || line.inline?.some((n) => n.focused)) {
+        if (!tier1Set.has(i)) {
+          tier1Set.add(i);
+          tier1.push(i);
+        }
+        for (const anc of ancestorPositionsOf(lines, i)) {
+          if (!tier1Set.has(anc)) {
+            tier1Set.add(anc);
+            tier1.push(anc);
+          }
+        }
+      }
+    }
+
+    const tier2: number[] = [];
+    const tier3: number[] = [];
+    for (let i = 0; i < lines.length; i++) {
+      if (tier1Set.has(i)) continue;
+      const line = lines[i]!;
+      if (isInteractive(line.node) || (line.inline?.length ?? 0) > 0) tier2.push(i);
+      else tier3.push(i);
+    }
+
+    const selected = new Set<number>();
+    let usedBodyChars = 0;
+    for (const pos of [...tier1, ...tier2, ...tier3]) {
+      if (selected.size >= maxLines) break;
+      const lineChars = formatted[pos]!.length + (selected.size > 0 ? 1 : 0);
+      if (bodyCharBudget !== undefined && usedBodyChars + lineChars > bodyCharBudget) continue;
+      selected.add(pos);
+      usedBodyChars += lineChars;
+    }
+
+    omitted = lines.length - selected.size;
+    if (omitted > 0) {
+      const ordered = [...selected].sort((a, b) => a - b);
+      renderedLines = ordered.map((pos) => formatted[pos]!);
+      truncationLine = makeMarker(omitted);
+    }
   }
-  const out = [view.header];
-  if (note) out.push(note);
-  out.push(...lines.map((line) => `${"\t".repeat(line.depth)}${line.text}`));
-  if (omitted > 0) {
-    out.push(`… ${omitted} more lines not shown. Narrow the view with get_app_state(query=…) or use find_element.`);
-  }
-  if (state.truncated) out.push("(The app's accessibility tree was larger than the snapshot limit; some elements are missing.)");
-  if (!view.lines.length) out.push("(No accessibility elements. The app may draw its own UI; use a screenshot and coordinates.)");
-  if (view.focusedLine) out.push(`The focused element is: ${view.focusedLine}`);
+
+  const out = [...prefixParts, ...renderedLines];
+  if (truncationLine) out.push(truncationLine);
+  out.push(...suffixParts);
   return out.join("\n");
 }
 

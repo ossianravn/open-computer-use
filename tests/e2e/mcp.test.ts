@@ -26,12 +26,20 @@ const prompts: string[] = [];
 
 type Content = { type: string; text?: string; data?: string };
 
-async function call(name: string, args: Record<string, unknown>): Promise<{ text: string; isError: boolean; images: number }> {
-  const result = (await client.callTool({ name, arguments: args })) as { content: Content[]; isError?: boolean };
+async function call(
+  name: string,
+  args: Record<string, unknown>,
+): Promise<{ text: string; isError: boolean; images: number; structured?: Record<string, unknown> }> {
+  const result = (await client.callTool({ name, arguments: args })) as {
+    content: Content[];
+    isError?: boolean;
+    structuredContent?: Record<string, unknown>;
+  };
   return {
     text: result.content.filter((part) => part.type === "text").map((part) => part.text).join("\n"),
     isError: !!result.isError,
     images: result.content.filter((part) => part.type === "image").length,
+    structured: result.structuredContent,
   };
 }
 
@@ -153,4 +161,59 @@ test("decision model resolves a paraphrased target", { skip: !windows || !withDe
   const guarded = await call("click", { app: title, target: "the button on the far right" });
   assert.equal(guarded.isError, true);
   assert.match(guarded.text, /"delete"/);
+});
+
+test("structured selector, wait_for, read_text, window_action, and structured batch receipts work live", { skip: !windows }, async () => {
+  const setBySelector = await call("set_value", {
+    app: title,
+    selector: { role: "text field", name: "Full name" },
+    value: "Ada Lovelace",
+  });
+  assert.equal(setBySelector.isError, false, setBySelector.text);
+  assert.match(setBySelector.text, /selector match/);
+  assert.equal(setBySelector.structured?.status, "ok");
+
+  const waited = await call("wait_for", {
+    app: title,
+    condition: "value_equals",
+    selector: { role: "text field", name: "Full name" },
+    value: "Ada Lovelace",
+    timeout_ms: 2000,
+  });
+  assert.equal(waited.isError, false, waited.text);
+  assert.equal(waited.structured?.status, "ok");
+  assert.match(waited.text, /Condition "value_equals" met/);
+
+  const read = await call("read_text", {
+    app: title,
+    selector: { role: "text field", name: "Full name" },
+  });
+  assert.equal(read.isError, false, read.text);
+  assert.match(read.text, /<untrusted_ui_content/);
+  assert.match(read.text, /Ada Lovelace/);
+
+  const focused = await call("window_action", { app: title, action: "activate" });
+  assert.equal(focused.isError, false, focused.text);
+
+  const failedBatch = await call("perform_actions", {
+    app: title,
+    actions: [
+      { action: "click", element_index: 99999 },
+      { action: "click", target: "Save draft" },
+    ],
+  });
+  assert.equal(failedBatch.isError, true, "failed batch must set MCP isError=true");
+  assert.equal(failedBatch.structured?.status, "failed");
+  assert.equal(failedBatch.structured?.failedStep, 1);
+  assert.equal(failedBatch.structured?.skippedSteps, 1);
+});
+
+test("live Gemini Decision 2 evaluates expect verdict after submitting form", { skip: !windows || !withGemini }, async () => {
+  const clicked = await call("click", {
+    app: title,
+    selector: { role: "button", name: "Submit" },
+    expect: "the status shows Ada Lovelace was submitted",
+  });
+  assert.equal(clicked.isError, false, clicked.text);
+  assert.match(clicked.text, /Expectation "the status shows Ada Lovelace was submitted": likely met \(Gemini p=/);
 });

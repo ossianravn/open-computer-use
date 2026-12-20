@@ -1,13 +1,15 @@
-//! Top-level window inventory and activation.
+//! Top-level window inventory, identity, ownership, activation and window actions.
 
 use std::collections::HashMap;
+use std::thread::sleep;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
+use serde_json::{Value, json};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::System::Threading::{
-    AttachThreadInput, GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32,
+    AttachThreadInput, GetCurrentThreadId, GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -15,16 +17,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, IsWindowEnabled, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VK_MENU,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, EnumChildWindows, EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW,
-    GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
-    SW_RESTORE, SetForegroundWindow, ShowWindow, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    BringWindowToTop, EnumChildWindows, EnumWindows, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetClassNameW,
+    GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW, SW_MAXIMIZE,
+    SW_MINIMIZE, SW_RESTORE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
+    SetWindowPos, ShowWindow, WM_CLOSE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, PWSTR};
 
 use crate::rpc::{RpcError, parse, to_value};
 
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Rect {
     pub x: i32,
     pub y: i32,
@@ -45,6 +48,8 @@ pub struct WindowInfo {
     pub title: String,
     pub class_name: String,
     pub pid: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub process_start_time: Option<u64>,
     pub process_name: String,
     pub exe_path: Option<String>,
     pub rect: Rect,
@@ -58,6 +63,12 @@ pub struct WindowInfo {
     /// A window a person would see in the taskbar or Alt+Tab.
     pub app_window: bool,
     pub dpi: u32,
+}
+
+#[derive(Clone, Default)]
+pub struct ProcessInfo {
+    pub exe_path: Option<String>,
+    pub start_time_ms: Option<u64>,
 }
 
 pub fn hwnd_from(value: i64) -> HWND {
@@ -101,16 +112,97 @@ fn window_pid(hwnd: HWND) -> u32 {
     pid
 }
 
-pub fn process_path(pid: u32) -> Option<String> {
+/// Convert a Windows FILETIME (100-ns intervals since 1601-01-01 UTC) to exact u64
+/// milliseconds since 1601, which stays exact in JS IEEE-754 numbers.
+pub(crate) fn filetime_to_ms(ft: FILETIME) -> Option<u64> {
+    let ticks = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
+    (ticks > 0).then_some(ticks / 10_000)
+}
+
+pub fn process_info(pid: u32) -> ProcessInfo {
+    if pid == 0 {
+        return ProcessInfo::default();
+    }
     unsafe {
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return ProcessInfo::default();
+        };
         let mut buf = vec![0u16; 1024];
         let mut size = buf.len() as u32;
-        let result = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut size);
+        let exe_path = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut size)
+            .ok()
+            .map(|_| String::from_utf16_lossy(&buf[..size as usize]));
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        let start_time_ms = GetProcessTimes(process, &mut creation, &mut exit, &mut kernel, &mut user)
+            .ok()
+            .and_then(|_| filetime_to_ms(creation));
         let _ = CloseHandle(process);
-        result.ok()?;
-        Some(String::from_utf16_lossy(&buf[..size as usize]))
+        ProcessInfo { exe_path, start_time_ms }
     }
+}
+
+pub fn process_start_time(pid: u32) -> Option<u64> {
+    process_info(pid).start_time_ms
+}
+
+/// True when `candidate` is a child of `target` or owned (directly or transitively up to
+/// 16 hops) by `target`. Cycle-safe.
+pub fn is_owned_by(candidate: HWND, target: HWND) -> bool {
+    if candidate.is_invalid() || target.is_invalid() || candidate == target {
+        return false;
+    }
+    unsafe {
+        let root = GetAncestor(candidate, GA_ROOT);
+        let mut current = if root.is_invalid() { candidate } else { root };
+        if current == target {
+            return true;
+        }
+        let mut visited = [0isize; 16];
+        let mut seen = 0usize;
+        for _ in 0..16 {
+            let key = current.0 as isize;
+            if visited[..seen].contains(&key) {
+                return false;
+            }
+            visited[seen] = key;
+            seen += 1;
+            let Ok(owner) = GetWindow(current, GW_OWNER) else {
+                return false;
+            };
+            if owner.is_invalid() {
+                return false;
+            }
+            if owner == target {
+                return true;
+            }
+            current = owner;
+        }
+    }
+    false
+}
+
+pub(crate) fn is_transient_popup_class(name: &str) -> bool {
+    name.eq_ignore_ascii_case("#32768")
+        || name.eq_ignore_ascii_case("ComboLBox")
+        || name.eq_ignore_ascii_case("DropDown")
+        || name.eq_ignore_ascii_case("SysShadow")
+        || name.eq_ignore_ascii_case("PopupHost")
+        || name.eq_ignore_ascii_case("Xaml_WindowedPopupClass")
+}
+
+/// True when `hwnd` (or its root window) is a transient menu/dropdown/popup class.
+pub fn is_transient_popup(hwnd: HWND) -> bool {
+    if hwnd.is_invalid() {
+        return false;
+    }
+    if is_transient_popup_class(&class_name(hwnd)) {
+        return true;
+    }
+    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    !root.is_invalid() && root != hwnd && is_transient_popup_class(&class_name(root))
 }
 
 fn is_cloaked(hwnd: HWND) -> bool {
@@ -172,8 +264,8 @@ fn file_name(path: &str) -> String {
     path.rsplit(['\\', '/']).next().unwrap_or(path).to_string()
 }
 
-fn cached_process_path(pid: u32, cache: &mut HashMap<u32, Option<String>>) -> Option<String> {
-    cache.entry(pid).or_insert_with(|| process_path(pid)).clone()
+fn cached_process_info(pid: u32, cache: &mut HashMap<u32, ProcessInfo>) -> ProcessInfo {
+    cache.entry(pid).or_insert_with(|| process_info(pid)).clone()
 }
 
 fn check_app_window(
@@ -198,17 +290,26 @@ fn describe_window_with_cache(
     hwnd: HWND,
     foreground_hwnd: HWND,
     visible_uncloaked: Option<bool>,
-    pid_paths: &mut HashMap<u32, Option<String>>,
+    pid_cache: &mut HashMap<u32, ProcessInfo>,
 ) -> WindowInfo {
     let mut pid = window_pid(hwnd);
-    let mut exe_path = cached_process_path(pid, pid_paths);
-    if exe_path.as_deref().map(file_name).is_some_and(|name| name.eq_ignore_ascii_case("ApplicationFrameHost.exe")) {
+    let mut proc_info = cached_process_info(pid, pid_cache);
+    if proc_info
+        .exe_path
+        .as_deref()
+        .map(file_name)
+        .is_some_and(|name| name.eq_ignore_ascii_case("ApplicationFrameHost.exe"))
+    {
         if let Some(hosted) = hosted_app_pid(hwnd, pid) {
             pid = hosted;
-            exe_path = cached_process_path(hosted, pid_paths).or(exe_path);
+            let hosted_info = cached_process_info(hosted, pid_cache);
+            proc_info = ProcessInfo {
+                exe_path: hosted_info.exe_path.or(proc_info.exe_path),
+                start_time_ms: hosted_info.start_time_ms.or(proc_info.start_time_ms),
+            };
         }
     }
-    let process_name = exe_path.as_deref().map(file_name).unwrap_or_default();
+    let process_name = proc_info.exe_path.as_deref().map(file_name).unwrap_or_default();
     unsafe {
         let title = window_text(hwnd);
         let rect = frame_rect(hwnd);
@@ -221,8 +322,9 @@ fn describe_window_with_cache(
             title,
             class_name: class_name(hwnd),
             pid,
+            process_start_time: proc_info.start_time_ms,
             process_name,
-            exe_path,
+            exe_path: proc_info.exe_path,
             rect,
             minimized,
             maximized: IsZoomed(hwnd).as_bool(),
@@ -236,9 +338,9 @@ fn describe_window_with_cache(
 }
 
 pub fn describe_window(hwnd: HWND) -> WindowInfo {
-    let mut pid_paths = HashMap::new();
+    let mut pid_cache = HashMap::new();
     let foreground = unsafe { GetForegroundWindow() };
-    describe_window_with_cache(hwnd, foreground, None, &mut pid_paths)
+    describe_window_with_cache(hwnd, foreground, None, &mut pid_cache)
 }
 
 #[derive(Deserialize, Default)]
@@ -261,19 +363,18 @@ pub fn list_windows(params: Value) -> Result<Value, RpcError> {
     }
     let own_pid = std::process::id();
     let foreground = unsafe { GetForegroundWindow() };
-    let mut pid_paths: HashMap<u32, Option<String>> = HashMap::new();
+    let mut pid_cache: HashMap<u32, ProcessInfo> = HashMap::new();
     let mut windows: Vec<WindowInfo> = Vec::with_capacity(handles.len().min(64));
     for hwnd in handles {
         // The helper's own overlay windows are not apps.
         if window_pid(hwnd) == own_pid {
             continue;
         }
-        let visible_uncloaked = unsafe { IsWindowVisible(hwnd).as_bool() && !is_cloaked(hwnd) };
-        if !visible_uncloaked {
+        if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
             continue;
         }
         if !params.include_all {
-            // Fast cheap rejection before OpenProcess / DWM calls for non-app windows.
+            // Fast cheap rejection before the cross-process DWM RPC (`is_cloaked`) and OpenProcess.
             if unsafe { GetWindowTextLengthW(hwnd) } == 0 {
                 continue;
             }
@@ -283,7 +384,10 @@ pub fn list_windows(params: Value) -> Result<Value, RpcError> {
                 continue;
             }
         }
-        let info = describe_window_with_cache(hwnd, foreground, Some(true), &mut pid_paths);
+        if is_cloaked(hwnd) {
+            continue;
+        }
+        let info = describe_window_with_cache(hwnd, foreground, Some(true), &mut pid_cache);
         if params.include_all || info.app_window {
             windows.push(info);
         }
@@ -335,14 +439,139 @@ pub fn bring_to_front(hwnd: HWND) -> bool {
         // SetForegroundWindow for this process.
         tap_alt();
         let _ = SetForegroundWindow(hwnd);
-        std::thread::sleep(std::time::Duration::from_millis(30));
+        sleep(Duration::from_millis(30));
         GetForegroundWindow() == hwnd
     }
 }
 
 pub fn activate_window(params: Value) -> Result<Value, RpcError> {
     let params: ActivateParams = parse(params)?;
+    crate::guard::check_stop()?;
     let hwnd = ensure_window(params.hwnd)?;
     let foreground = bring_to_front(hwnd);
-    Ok(serde_json::json!({ "foreground": foreground, "window": describe_window(hwnd) }))
+    Ok(json!({ "foreground": foreground, "window": describe_window(hwnd) }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WindowActionParams {
+    hwnd: i64,
+    action: String,
+    #[serde(default)]
+    x: Option<i32>,
+    #[serde(default)]
+    y: Option<i32>,
+    #[serde(default)]
+    width: Option<i32>,
+    #[serde(default)]
+    height: Option<i32>,
+}
+
+pub fn window_action(params: Value) -> Result<Value, RpcError> {
+    let params: WindowActionParams = parse(params)?;
+    crate::guard::check_stop()?;
+    let hwnd = ensure_window(params.hwnd)?;
+    match params.action.as_str() {
+        "activate" => {
+            let _ = bring_to_front(hwnd);
+            Ok(json!({ "ok": true, "window": describe_window(hwnd) }))
+        }
+        "minimize" => {
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            }
+            Ok(json!({ "ok": true, "window": describe_window(hwnd) }))
+        }
+        "maximize" => {
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+            }
+            Ok(json!({ "ok": true, "window": describe_window(hwnd) }))
+        }
+        "restore" => {
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            Ok(json!({ "ok": true, "window": describe_window(hwnd) }))
+        }
+        "close" => {
+            unsafe {
+                PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0))?;
+            }
+            let mut closed = false;
+            for _ in 0..5 {
+                sleep(Duration::from_millis(20));
+                if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+                    closed = true;
+                    break;
+                }
+            }
+            if closed {
+                Ok(json!({ "ok": true, "closed": true }))
+            } else {
+                Ok(json!({ "ok": true, "closed": false, "window": describe_window(hwnd) }))
+            }
+        }
+        "move" => {
+            let (Some(x), Some(y)) = (params.x, params.y) else {
+                return Err(RpcError::new("bad_params", "windowAction 'move' requires both x and y."));
+            };
+            unsafe {
+                SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)?;
+            }
+            Ok(json!({ "ok": true, "window": describe_window(hwnd) }))
+        }
+        "resize" => {
+            let (Some(width), Some(height)) = (params.width, params.height) else {
+                return Err(RpcError::new("bad_params", "windowAction 'resize' requires both width and height."));
+            };
+            if width <= 0 || height <= 0 {
+                return Err(RpcError::new("bad_params", "windowAction 'resize' width and height must be positive."));
+            }
+            let (x, y, flags) = match (params.x, params.y) {
+                (Some(x), Some(y)) => (x, y, SWP_NOZORDER | SWP_NOACTIVATE),
+                _ => (0, 0, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE),
+            };
+            unsafe {
+                SetWindowPos(hwnd, None, x, y, width, height, flags)?;
+            }
+            Ok(json!({ "ok": true, "window": describe_window(hwnd) }))
+        }
+        other => Err(RpcError::new("bad_params", format!("Unknown windowAction {other:?}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn converts_filetime_to_exact_js_ms() {
+        assert_eq!(filetime_to_ms(FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }), None);
+        // 134_000_000_000_000_000 ticks -> 13_400_000_000_000 ms (exact in f64 / JS number)
+        let ticks: u64 = 134_000_000_000_000_000;
+        let ft = FILETIME {
+            dwLowDateTime: ticks as u32,
+            dwHighDateTime: (ticks >> 32) as u32,
+        };
+        let ms = filetime_to_ms(ft).unwrap();
+        assert_eq!(ms, 13_400_000_000_000);
+        assert!(ms < (1u64 << 53));
+    }
+
+    #[test]
+    fn recognizes_transient_popup_classes() {
+        for class in ["#32768", "ComboLBox", "DropDown", "SysShadow", "PopupHost", "Xaml_WindowedPopupClass"] {
+            assert!(is_transient_popup_class(class), "expected {class} to match");
+        }
+        assert!(!is_transient_popup_class("Notepad"));
+        assert!(!is_transient_popup_class("Chrome_WidgetWin_1"));
+    }
+
+    #[test]
+    fn current_process_has_start_time() {
+        let info = process_info(std::process::id());
+        assert!(info.exe_path.is_some());
+        assert!(info.start_time_ms.is_some_and(|ms| ms > 0 && ms < (1u64 << 53)));
+    }
 }

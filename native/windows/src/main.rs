@@ -3,10 +3,11 @@
 //! Speaks newline-delimited JSON-RPC on stdio. One request per line:
 //!   {"id": 1, "method": "listWindows", "params": {}}
 //! One response per line:
-//!   {"id": 1, "result": ...}  or  {"id": 1, "error": {"code": "...", "message": "..."}}
+//!   {"id": 1, "result": ...}  or  {"id": 1, "error": {"code": "...", "message": "...", "details": ...}}
 //!
-//! All UI Automation work happens on the main thread, in request order. Diagnostics go
-//! to stderr so they never corrupt the protocol stream.
+//! All UI Automation snapshot work happens on the main thread, in request order; element
+//! actions run on a bounded reusable MTA worker pool. Diagnostics go to stderr so they
+//! never corrupt the protocol stream.
 
 mod capture;
 mod guard;
@@ -19,13 +20,26 @@ mod windows_enum;
 use std::io::{BufRead, Write};
 
 use rpc::{Request, Response, RpcError};
-use serde_json::Value;
+use serde_json::{Value, json};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const PROTOCOL_VERSION: u32 = 2;
+pub const SOURCE_HASH: &str = env!("OCU_SOURCE_HASH");
+
+const CAPABILITIES: &[&str] = &[
+    "delivery_status",
+    "operation_registry",
+    "scoped_snapshot",
+    "screenshot_region",
+    "physical_input_mutex",
+    "process_start_time",
+    "window_action",
+    "clipboard",
+];
 
 fn main() {
     unsafe {
@@ -76,14 +90,28 @@ fn main() {
 
 fn dispatch(session: &mut uia::Session, method: &str, params: Value) -> Result<Value, RpcError> {
     match method {
-        "ping" => Ok(serde_json::json!({ "version": VERSION, "platform": "windows" })),
+        "ping" => Ok(json!({
+            "version": VERSION,
+            "protocolVersion": PROTOCOL_VERSION,
+            "platform": "windows",
+            "arch": std::env::consts::ARCH,
+            "sourceHash": SOURCE_HASH,
+            "pid": std::process::id(),
+            "guardEnabled": guard::is_enabled(),
+            "capabilities": CAPABILITIES,
+        })),
         "listWindows" => windows_enum::list_windows(params),
         "snapshot" => session.snapshot(params),
         "elementAction" => session.element_action(params),
+        "operationStatus" => session.operation_status(params),
+        "listOperations" => session.list_operations(params),
         "elementInfo" => session.element_info(params),
         "elementAtPoint" => session.element_at_point(params),
         "focusedElement" => session.focused_element(params),
         "activateWindow" => windows_enum::activate_window(params),
+        "windowAction" => windows_enum::window_action(params),
+        "clipboardGet" => input::clipboard_get(params),
+        "clipboardSet" => input::clipboard_set(params),
         "click" => input::click(params),
         "moveMouse" => input::move_mouse(params),
         "drag" => input::drag(params),

@@ -45,9 +45,9 @@ export type AskUser = (app: AppIdentity, window: WindowInfo) => Promise<Approval
 export type ReloadApprovals = () => Pick<Config, "approval" | "approvedApps"> & Partial<Pick<Config, "blockedApps">>;
 
 /**
- * Per-app approval. The default mode, "all", approves every app. In "prompt" and "allowlist" modes, approvals live in the user's config
- * (always) or this session (session). Agents cannot approve apps: only the user,
- * through the client's prompt, the CLI or the config file.
+ * Per-app approval. The default mode, "all", approves every app. In "prompt" and "allowlist" modes,
+ * approvals live in the user's config (always) or this session (session). Agents cannot approve apps:
+ * only the user, through the client's prompt, the CLI or the config file.
  */
 export class Approvals {
   private readonly session = new Set<string>();
@@ -61,6 +61,26 @@ export class Approvals {
     this.reload = reload;
   }
 
+  /**
+   * Apply freshly loaded policy settings in-place so policy tightening (e.g. "all" -> "allowlist"
+   * or "prompt"), allowlist edits, and blockedApps updates take effect immediately without restart.
+   */
+  syncFromConfig(fresh: Pick<Config, "approval" | "approvedApps"> & Partial<Pick<Config, "blockedApps">>): void {
+    this.config.approval = fresh.approval;
+    this.config.approvedApps = [...fresh.approvedApps];
+    if (fresh.blockedApps !== undefined) {
+      this.config.blockedApps = [...fresh.blockedApps];
+    }
+    if (fresh.approval === "allowlist") {
+      this.session.clear();
+    }
+  }
+
+  /** Replace the active blockedApps list in-place. */
+  setBlockedApps(blockedApps: string[]): void {
+    this.config.blockedApps = [...blockedApps];
+  }
+
   isApproved(app: AppIdentity): boolean {
     return (
       this.config.approval === "all" ||
@@ -70,17 +90,15 @@ export class Approvals {
   }
 
   async ensure(window: WindowInfo): Promise<void> {
-    const app = appIdentity(window);
-    if (this.reload && !this.isApproved(app)) {
+    if (this.reload) {
       try {
-        const fresh = this.reload();
-        this.config.approval = fresh.approval;
-        this.config.approvedApps = fresh.approvedApps;
-        if (fresh.blockedApps) this.config.blockedApps = fresh.blockedApps;
+        this.syncFromConfig(this.reload());
       } catch {
         // Keep the settings the server started with.
       }
     }
+    assertNotBlocked(window, this.config);
+    const app = appIdentity(window);
     if (this.isApproved(app)) return;
     if (this.config.approval === "prompt" && this.askUser) {
       const decision = await this.askUser(app, window);

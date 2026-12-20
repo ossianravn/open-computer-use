@@ -117,14 +117,44 @@ struct Surface {
     size: SIZE,
 }
 
+struct OwnedGdiObject(HGDIOBJ);
+
+impl Drop for OwnedGdiObject {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = DeleteObject(self.0);
+            }
+        }
+    }
+}
+
+struct OwnedMemDc(HDC);
+
+impl Drop for OwnedMemDc {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = DeleteDC(self.0);
+            }
+        }
+    }
+}
+
 impl Surface {
     fn new(origin: POINT, width: i32, height: i32) -> Option<Self> {
         let width = width.max(1);
         let height = height.max(1);
         unsafe {
             let screen = GetDC(None);
+            if screen.is_invalid() {
+                return None;
+            }
             let dc = CreateCompatibleDC(Some(screen));
             ReleaseDC(None, screen);
+            if dc.is_invalid() {
+                return None;
+            }
             let info = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -138,8 +168,23 @@ impl Surface {
                 ..Default::default()
             };
             let mut bits = std::ptr::null_mut();
-            let bitmap = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+            let Ok(bitmap) = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) else {
+                let _ = DeleteDC(dc);
+                return None;
+            };
+            if bitmap.is_invalid() || bits.is_null() {
+                if !bitmap.is_invalid() {
+                    let _ = DeleteObject(HGDIOBJ(bitmap.0));
+                }
+                let _ = DeleteDC(dc);
+                return None;
+            }
             let old = SelectObject(dc, HGDIOBJ(bitmap.0));
+            if old.is_invalid() || old.0 as isize == -1 {
+                let _ = DeleteObject(HGDIOBJ(bitmap.0));
+                let _ = DeleteDC(dc);
+                return None;
+            }
             Some(Self { dc, bitmap, old, pixels: bits as *mut u8, origin, size: SIZE { cx: width, cy: height } })
         }
     }
@@ -237,31 +282,43 @@ fn paint_pill(text: &str, scale: f32, monitor: RECT, top: i32) -> Option<Surface
     let gap = (9.0 * scale).round() as i32;
     let wide: Vec<u16> = text.encode_utf16().collect();
     unsafe {
-        let font = CreateFontW(
-            -(13.5 * scale).round() as i32,
-            0,
-            0,
-            0,
-            FW_SEMIBOLD.0 as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            ANTIALIASED_QUALITY,
-            0,
-            w!("Segoe UI"),
-        );
+        let font = OwnedGdiObject(HGDIOBJ(
+            CreateFontW(
+                -(13.5 * scale).round() as i32,
+                0,
+                0,
+                0,
+                FW_SEMIBOLD.0 as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                ANTIALIASED_QUALITY,
+                0,
+                w!("Segoe UI"),
+            )
+            .0,
+        ));
+        if font.0.is_invalid() {
+            return None;
+        }
         // Measure with the font on a scratch DC.
         let screen = GetDC(None);
-        let measure = CreateCompatibleDC(Some(screen));
+        if screen.is_invalid() {
+            return None;
+        }
+        let measure = OwnedMemDc(CreateCompatibleDC(Some(screen)));
         ReleaseDC(None, screen);
-        let previous = SelectObject(measure, HGDIOBJ(font.0));
+        if measure.0.is_invalid() {
+            return None;
+        }
+        let previous = SelectObject(measure.0, font.0);
         let mut extent = SIZE::default();
-        let _ = GetTextExtentPoint32W(measure, &wide, &mut extent);
-        SelectObject(measure, previous);
-        let _ = DeleteDC(measure);
+        let _ = GetTextExtentPoint32W(measure.0, &wide, &mut extent);
+        SelectObject(measure.0, previous);
+        drop(measure);
 
         let width = pad + dot + gap + extent.cx + pad;
         let origin = POINT { x: monitor.left + (monitor.right - monitor.left - width) / 2, y: top };
@@ -273,22 +330,22 @@ fn paint_pill(text: &str, scale: f32, monitor: RECT, top: i32) -> Option<Surface
         for pixel in surface.pixels().chunks_exact_mut(4) {
             pixel.copy_from_slice(&[background[2], background[1], background[0], 0]);
         }
-        let brush = CreateSolidBrush(COLORREF(0x00FF7B3D)); // the glow blue, as 0x00BBGGRR
-        let previous_brush = SelectObject(surface.dc, HGDIOBJ(brush.0));
+        let brush = OwnedGdiObject(HGDIOBJ(CreateSolidBrush(COLORREF(0x00FF7B3D)).0)); // the glow blue, as 0x00BBGGRR
+        let previous_brush = SelectObject(surface.dc, brush.0);
         let pen = windows::Win32::Graphics::Gdi::GetStockObject(windows::Win32::Graphics::Gdi::NULL_PEN);
         let previous_pen = SelectObject(surface.dc, pen);
         let dot_top = (height - dot) / 2;
         let _ = Ellipse(surface.dc, pad, dot_top, pad + dot + 1, dot_top + dot + 1);
         SelectObject(surface.dc, previous_pen);
         SelectObject(surface.dc, previous_brush);
-        let _ = DeleteObject(HGDIOBJ(brush.0));
+        drop(brush);
 
-        let previous_font = SelectObject(surface.dc, HGDIOBJ(font.0));
+        let previous_font = SelectObject(surface.dc, font.0);
         SetBkMode(surface.dc, TRANSPARENT);
         SetTextColor(surface.dc, COLORREF(0x00FFFFFF));
         let _ = TextOutW(surface.dc, pad + dot + gap, (height - extent.cy) / 2, &wide);
         SelectObject(surface.dc, previous_font);
-        let _ = DeleteObject(HGDIOBJ(font.0));
+        drop(font);
 
         // Rounded-pill coverage with a one-pixel soft edge, then premultiply.
         let radius = height as f32 / 2.0;

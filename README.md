@@ -1,28 +1,30 @@
 # open-cu
 
-![open-cu: computer use for every agent. Claude Code, Codex, OpenCode and any MCP client.](docs/assets/header.jpg)
+![open-cu: computer use for every agent. Claude Code, Codex, OpenCode, Antigravity, Gemini CLI and any MCP client on Windows, macOS and WSL2.](docs/assets/header.jpg)
 
-[![Version 0.2.2](https://img.shields.io/badge/version-v0.2.2-D4572A)](#compatibility-and-status) [![Claude Code plugin](https://img.shields.io/badge/Claude_Code-plugin-D97757?logo=claude&logoColor=white)](#claude-code) [![Codex plugin](https://img.shields.io/badge/Codex-plugin-202020)](#codex) [![OpenCode v2 plugin](https://img.shields.io/badge/OpenCode_v2-plugin-343434)](#opencode-v2) [![Antigravity plugin](https://img.shields.io/badge/Antigravity-plugin-4285F4)](#antigravity) [![Gemini CLI extension](https://img.shields.io/badge/Gemini_CLI-extension-8E75B2)](#gemini-cli) [![Any MCP client](https://img.shields.io/badge/MCP-any_client-5A5A5A)](#any-other-mcp-client) [![Windows 10/11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4)](#install) [![Node.js 22.18+](https://img.shields.io/badge/Node.js-22.18%2B-5FA04E?logo=nodedotjs&logoColor=white)](#install) [![MIT license](https://img.shields.io/badge/license-MIT-3568C8)](LICENSE)
+[![Version 0.2.2](https://img.shields.io/badge/version-v0.2.2-D4572A)](#compatibility-and-status) [![Claude Code plugin](https://img.shields.io/badge/Claude_Code-plugin-D97757?logo=claude&logoColor=white)](#claude-code) [![Codex plugin](https://img.shields.io/badge/Codex-plugin-202020)](#codex) [![OpenCode v2 plugin](https://img.shields.io/badge/OpenCode_v2-plugin-343434)](#opencode-v2) [![Antigravity plugin](https://img.shields.io/badge/Antigravity-plugin-4285F4)](#antigravity) [![Gemini CLI extension](https://img.shields.io/badge/Gemini_CLI-extension-8E75B2)](#gemini-cli) [![Any MCP client](https://img.shields.io/badge/MCP-any_client-5A5A5A)](#any-other-mcp-client) [![Windows 10/11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4)](#install) [![macOS 14+](https://img.shields.io/badge/macOS-14%2B-000000?logo=apple&logoColor=white)](#install) [![Node.js 22.18+](https://img.shields.io/badge/Node.js-22.18%2B-5FA04E?logo=nodedotjs&logoColor=white)](#install) [![MIT license](https://img.shields.io/badge/license-MIT-3568C8)](LICENSE)
 
 **Let your coding agent use the apps on your computer.**
 
 open-cu (Open Computer Use) lets **Claude Code, Codex, OpenCode, Antigravity, Gemini CLI
-or any MCP client** read
-and operate Windows and macOS desktop apps. It can open an app, read its window, click buttons,
-fill in forms and type, and it reports back only what changed. It speaks the same tool
-language as OpenAI's Codex Computer Use, but it is open source and works with any agent.
-With the optional **Gemini Decisions API** (`gemini-decision-1`) or **TypeSafe Jev**
-model, your agent can simply *describe* what to click.
+or any MCP client** read and operate Windows, macOS and **WSL2** desktop apps. It can open
+an app, read its accessibility tree, click buttons, fill in forms, wait locally for UI
+conditions, manage windows, read full text or clipboard content, and report back only what
+changed. It speaks the same compact tree grammar as OpenAI's Codex Computer Use, stays
+open source, and works with any agent. With optional **Gemini Decision 2**
+(`gemini-decision-2`) or **TypeSafe Jev** targeting, your agent can simply *describe* what
+to click—or use deterministic structured `selector` queries with zero model calls.
 
-**12 tools** · **Window reads in ~50 ms** · **Diffs, not dumps** · **Works out of the box** · **Optional Gemini / Jev targeting**
+**16 tools** · **Window reads in ~50 ms** · **Diffs, not dumps** · **Works out of the box** · **Optional Gemini Decision 2 / Jev targeting**
 
-**Contents** · [See it work](#see-it-work) · [Install](#install) · [First steps](#first-steps) · [Gemini / Jev targeting](#faster-targeting-with-gemini-decisions-api-or-jev-optional) · [Tools](#what-your-agent-can-do) · [Safety](#safety-and-privacy) · [Troubleshooting](#troubleshooting)
+**Contents** · [See it work](#see-it-work) · [Install](#install) · [First steps](#first-steps) · [Gemini Decision 2 / Jev targeting](#faster-targeting-with-gemini-decision-2-or-jev-optional) · [Tools](#what-your-agent-can-do) · [Safety](#safety-and-privacy) · [Troubleshooting](#troubleshooting)
 
 ## See it work
 
 A real run on a PC set to Danish (output condensed). The agent names the buttons in
-English, and Jev finds the Danish ones: *Syv*, *Multiplicer med*, *Er lig med*. The whole
-sequence is one tool call, and the screenshot was captured by open-cu afterwards.
+English, and the decision model finds the Danish ones: *Syv*, *Multiplicer med*,
+*Er lig med*. The whole sequence is one tool call, and the screenshot was captured by
+open-cu afterwards.
 
 <table>
 <tr>
@@ -38,13 +40,13 @@ perform_actions(app: "calculator",
 "multiply"  → 32 button Multiplicer med
 "the 6 key" → 43 button Seks
 "equals"    → 35 button Er lig med
-  Jev confidence 1.00 each, 231–359 ms
+  confidence 1.00 each, 231–359 ms
   Clicked via UI Automation (invoke)
 
 Changes:
 + 52 text Udtryk er 7 × 6=
 ~ 12 text Skærm er 42
-Expectation: likely met (Jev p=0.96)
+Expectation: likely met (p=0.96)
 ```
 
 </td>
@@ -54,20 +56,18 @@ Expectation: likely met (Jev p=0.96)
 </tr>
 </table>
 
-Without Jev, the agent reads the window and acts by element number:
-`click(app: "calculator", element_index: 44)`. Both ways work. Jev saves the agent a read
-when it already knows what it wants.
+Without a decision model, the agent can read the window and act by element number
+(`click(app: "calculator", element_index: 44)`) or by a zero-model structured selector
+(`click(app: "calculator", selector: { role: "button", automation_id: "num7Button" })`).
+All three targeting modes work out of the box.
 
 ## Install
 
-You need **Windows 10 or 11 (x64)** or **macOS 14+ (Apple silicon or Intel)**, [Node.js 22.18+ with npm](https://nodejs.org/en/download),
+You need **Windows 10 or 11 (x64)** (native or **WSL2**), or **macOS 14+ (Apple silicon
+or Intel)**, [Node.js 22.18+ with npm](https://nodejs.org/en/download),
 [Git](https://git-scm.com/downloads), and your agent app. There is nothing to build:
 the plugin ships both native helpers ready to run. On macOS, grant the permissions
 described below before using the tools.
-
-> [!IMPORTANT]
-> This repository is currently private. The GitHub account that Git uses on your
-> computer must have access to it.
 
 Choose your client:
 
@@ -79,6 +79,14 @@ Choose your client:
 | **Antigravity** (app, IDE and `agy` CLI) | [Run one install command](#antigravity) |
 | **Gemini CLI** | [Run one install command](#gemini-cli) |
 | **Anything else that speaks MCP** | [Add one server entry](#any-other-mcp-client) |
+
+### WSL2 (Windows host)
+
+If your coding agent runs inside **WSL2**, open-cu detects WSL automatically and spawns
+the shipped Windows helper (`native/windows/bin/ocu-win.exe`) over WSL Windows interop—no
+separate Windows daemon required. Make sure WSL interop is enabled (`[interop] enabled=true`
+in `/etc/wsl.conf`) and that `ocu-win.exe` is executable (`chmod +x` if needed). `OCU_*`
+environment variables are forwarded to the Windows helper via `WSLENV`.
 
 ### macOS permissions
 
@@ -129,8 +137,8 @@ for Claude Code, not terminal commands.
 <details>
 <summary>Claude Desktop: install through the Code tab's plugin browser</summary>
 
-Use a **local** session in the **Code** tab. Register the private marketplace once, in
-your terminal:
+Use a **local** session in the **Code** tab. Register the marketplace once, in your
+terminal:
 
 ```sh
 claude plugin marketplace add ossianravn/open-computer-use
@@ -349,41 +357,53 @@ time to stop it.
 >
 > Useful commands:
 >
-> - `open-cu doctor` checks everything.
+> - `open-cu doctor` (or `open-cu doctor --json`) checks the helper, guard, permissions, approvals, and targeting provider.
+> - `open-cu bench` runs the built-in local performance scorecard (`--mock` for no-desktop CI checks).
 > - `open-cu approval all` approves every app.
 > - `open-cu approval prompt` goes back to asking.
 
-## Faster targeting with Gemini Decisions API or Jev (optional)
+## Faster targeting with Gemini Decision 2 or Jev (optional)
 
 Most of an agent's computer-use time goes into reading. To click "Save", it fetches the
 window's whole element tree, finds the right line, then acts. With either Google's
-**Gemini Decisions API** (`gemini-decision-1`) or [TypeSafe Jev](https://docs.typesafe.ai)
-turned on, the agent can pass `target: "the Save button"` and act in one call. Both are
-fast zero-output judgment models that return calibrated probabilities in a few hundred
-milliseconds.
+**Gemini Decision 2** (`gemini-decision-2`, default Gemini model) or
+[TypeSafe Jev](https://docs.typesafe.ai) turned on, the agent can pass
+`target: "the Save button"` and act in one call. Both are fast zero-output judgment
+models that return calibrated probabilities in a few hundred milliseconds.
 
+- **Gemini Decision 2 (`gemini-decision-2`)** is a first-class alternative to Jev:
+  **$0.10 / 1M input tokens, $0 output** (with a free tier in AI Studio), full `[0, 1]`
+  calibrated probabilities, up to 200 default candidates per pass (capped at 254), and
+  optional **multimodal visual mode** (`gemini.visual: "auto"` or `"always"`) for visual
+  `expect` checks when the accessibility diff is empty or unclear and for disambiguating
+  unlabeled icon buttons. `gemini-decision-1` remains selectable via `--model gemini-decision-1`.
 - **It only acts on a clear match.** The model is asked twice with the options in opposite
   orders, plus whether the element exists at all. Anything uncertain returns a short
   list of candidates and changes nothing.
-- **It checks destructive picks.** When a description lands on *Delete*, *Send*, *Buy*
-  and the like without naming it, the model decides whether the description really means
-  that ("wipe all the data" → *Delete all data*: yes; "the button on the far right":
-  no). Without a model, the agent has to name it.
+- **It checks destructive picks.** When a description lands on *Delete*, *Send*, *Buy*,
+  *Slet*, *Löschen*, *Supprimer* and the like without naming it, the model decides whether
+  the description really means that ("wipe all the data" → *Delete all data*: yes; "the
+  button on the far right": no). Without a model, the agent has to name it explicitly.
 - **It checks outcomes.** Add `expect: "a Save As dialog opens"` and the model reports
-  whether the observed changes show it.
+  whether the observed changes (and, with `gemini.visual`, the window screenshot) show it.
 - **It handles any language.** English descriptions match a Danish Calculator, as shown
   above.
+- **Resilient by default.** Both providers enforce a shared transaction budget, a
+  per-provider circuit breaker, and clean fallback to local lexical matching (or automatic
+  Gemini → Jev failover when both are enabled in config).
 
-**Set up Gemini Decisions API:** get a key at [aistudio.google.com/apikey](https://aistudio.google.com/apikey),
+**Set up Gemini Decision 2:** get a key at [aistudio.google.com/apikey](https://aistudio.google.com/apikey),
 then run this in your terminal and paste the key at the hidden prompt:
 
 ```sh
 open-cu gemini setup
 ```
 
-It saves `GEMINI_API_KEY` to `~/.open-cu/gemini.env`, turns Gemini targeting on and makes
-a test request. You can also set `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) in your
-environment and run `open-cu gemini on` (or `OCU_GEMINI=1` / `--gemini`).
+It saves `GEMINI_API_KEY` to `~/.open-cu/gemini.env`, enables `gemini-decision-2`
+targeting and makes a test request. Pass `--visual auto` (or `OCU_GEMINI_VISUAL=auto`)
+to opt into multimodal window screenshots on empty-diff `expect` checks and ambiguous
+picks, or `--model gemini-decision-1` if you prefer Decision 1. You can also export
+`GEMINI_API_KEY` (or `GOOGLE_API_KEY`) and run `open-cu gemini on` (or `OCU_GEMINI=1` / `--gemini`).
 
 **Or set up TypeSafe Jev:** get a key at [console.typesafe.ai/keys](https://console.typesafe.ai/keys),
 then run:
@@ -399,11 +419,13 @@ to reuse that key.
 **Ready when** setup prints `targeting: on, model … answered in … ms`. Start a new agent
 session to use it.
 
-**Privacy and cost:** element names and roles from the apps you use, plus the agent's
-target text, are sent to your chosen provider (`generativelanguage.googleapis.com` or
-`api.typesafe.ai`). Screenshots never are. Both models produce zero output tokens, so a
-lookup costs a fraction of a cent. `open-cu gemini off` or `open-cu jev off` turns it
-off; without one, targets are matched by name and nothing leaves your computer.
+**Privacy and cost:** element names, roles, states and context from the apps you use, plus
+the agent's target text, are sent to your chosen provider (`generativelanguage.googleapis.com`
+or `api.typesafe.ai`). **Screenshots are off by default** (`gemini.visual: "off"`) and are
+only sent to Gemini if you explicitly opt in (`auto` or `always`). Both models produce
+zero output tokens, so a lookup costs a fraction of a cent. `open-cu gemini off` or
+`open-cu jev off` turns it off; without a decision model, structured `selector` queries and
+name matching run locally and nothing leaves your computer.
 
 More detail in [docs/jev.md](docs/jev.md).
 
@@ -411,18 +433,39 @@ More detail in [docs/jev.md](docs/jev.md).
 
 | Tool | What it does |
 |---|---|
-| `list_apps` | Open apps and their windows; `include_installed` adds installed apps |
+| `list_apps` | Open apps and their windows; `include_installed` adds installed apps *(read-only)* |
 | `launch_app` | Start an app by installed name (localized names work), program name or path |
-| `get_app_state` | Read a window as numbered lines, plus a screenshot when needed |
-| `find_element` | Rank the elements matching a description, without acting |
-| `click` | By element number, by description, or at screenshot coordinates |
-| `set_value` | Replace a field, combo box or slider value, and check that it took |
-| `type_text` | Type text, with any keyboard layout, accents and emoji |
-| `press_key` | Keys and shortcuts such as `ctrl+s` / `cmd+s`, `Return`, `Page_Down` |
-| `scroll` | Scroll a list, document or page |
+| `get_app_state` | Read a window as numbered lines (`query`, `root_element_index`, `max_chars`, `region`), plus a screenshot when needed *(read-only)* |
+| `find_element` | Rank the elements matching a description or structured `selector`, without acting *(read-only)* |
+| `click` | By `element_index`, structured `selector`, `target` description, or screenshot `(x, y)` |
+| `set_value` | Replace a field, combo box or slider value, and verify that it took |
+| `type_text` | Type text with any keyboard layout, accents, emoji and grapheme-safe chunking |
+| `press_key` | Keys and shortcuts such as `ctrl+s` / `cmd+s`, `Return`, `Page_Down`, `F5` |
+| `scroll` | Scroll a list, document, element or screenshot point |
 | `drag` | Drag between two screenshot points |
-| `perform_secondary_action` | Expand, Collapse, Show Menu, Toggle, Select, Read Text and more |
-| `perform_actions` | Run several steps in one call and report once |
+| `perform_secondary_action` | Expand, Collapse, Show Menu, Toggle, Select, Focus, Scroll Into View, Invoke, Read Text |
+| `perform_actions` | Smart batch execution of steps (including `wait` and `wait_for`) with one combined diff and per-step receipts |
+| `wait_for` | Wait locally with adaptive polling (0 model calls) for element, value, text, focus or window conditions *(read-only)* |
+| `window_action` | Manage windows directly: `activate`, `minimize`, `maximize`, `restore`, `close`, `move`, `resize` |
+| `read_text` | Read full text from an element or document, fenced in `<untrusted_ui_content>` boundaries *(read-only)* |
+| `clipboard` | Read (`get`, fenced) or write (`set`) the OS clipboard |
+
+Highlights across the tool surface:
+
+- **Structured `selector` targeting (0 model calls).** Pass
+  `selector: { role, name, name_contains, automation_id, within, value, enabled }` on
+  action, `find_element`, `read_text`, and `wait_for` calls for deterministic targeting
+  without an external API call.
+- **Local `wait_for` conditions.** Replace agent polling loops with a single `wait_for`
+  call (or `wait_for` step inside `perform_actions`) using adaptive backoff
+  (`50 → 100 → 200 → 250 ms`).
+- **Smart batching.** `perform_actions` skips redundant intermediate tree reads between
+  independent field edits and wait steps, cutting snapshot count and wall-clock time while
+  still refreshing on navigation, dialogs, or errors.
+- **Structured receipts & tool annotations.** Every tool emits calibrated MCP
+  `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`)
+  and returns machine-readable `structuredContent` receipts (delivery state, operation ID,
+  per-step status, phase timings, observation metadata) alongside human-readable text.
 
 The agent reads a window as compact, numbered lines. The format is the same as Codex
 Computer Use, so models already know it:
@@ -449,8 +492,9 @@ Edge work too, with links written inline: `see [Personal computer](#87).`
 
 - **Every app is allowed by default**, so the agent is never blocked midway.
   `open-cu approval prompt` asks you the first time each app is used, and
-  `open-cu approval allowlist` allows only apps you list with `open-cu approve`. Agents
-  have no tool for approving apps.
+  `open-cu approval allowlist` allows only apps you list with `open-cu approve`. Policy
+  changes on disk take effect immediately without restarting the server. Agents have no
+  tool for approving apps.
 - **Nothing is blocked by default.** Terminals, password managers, system tools, other
   agent apps (Claude, ChatGPT, Codex) and OS shortcuts (the Windows key, Spotlight, app
   switching) all work. To keep the agent out of an app, add its executable (or macOS
@@ -463,26 +507,32 @@ Edge work too, with links written inline: `see [Personal computer](#87).`
   - Turn it off with `"overlay": false` in the config or `OCU_OVERLAY=0`.
 - **You stay in charge.** Pressing **Esc** stops every action for 20 seconds and hides
   the overlay at once. The agent also backs off while you are using the keyboard or
-  mouse. Only timestamps are kept, never your keystrokes.
-- **The agent is told** to treat text on screen as data, not instructions. open-cu adds
-  no rules of its own about what to do in an app; your agent's own judgment applies.
-- **Everything runs locally** except the optional Gemini Decisions API or Jev lookups.
+  mouse, and never silently replays partially delivered physical input. Only timestamps
+  are kept, never your keystrokes.
+- **Prompt-injection hygiene.** Invisible zero-width, bidi override and control characters
+  are stripped from rendered UI text, full text/clipboard reads are fenced inside
+  `<untrusted_ui_content>` tags, and the agent is instructed to treat on-screen text as
+  data, not instructions.
+- **Everything runs locally** except optional Gemini Decision 2 or Jev lookups.
   Settings live in `~/.open-cu/config.json`; see [docs/configuration.md](docs/configuration.md).
 
 ## How it works
 
 ```text
-your agent ──MCP──▶ open-cu (Node) ──▶ native helper
-                    tools, safety,       Windows: Rust / UI Automation
-                    diffs, Jev           macOS: Swift / Accessibility + ScreenCaptureKit
+your agent ──MCP──▶ open-cu (Node) ──▶ native helper (NDJSON over stdio)
+                    16 tools, queue,     Windows / WSL2: Rust / UI Automation (ocu-win.exe)
+                    wait_for, diffs,     macOS 14+: Swift / Accessibility + ScreenCaptureKit (ocu-mac)
+                    Gemini 2 / Jev
 ```
 
-The Windows Rust helper reads windows through UI Automation in a single request per
-read. The macOS Swift helper uses Accessibility, CGEvent input and ScreenCaptureKit.
-It acts through the controls' own accessibility actions where it can, and falls
-back to real mouse and keyboard input when it must. Screenshots stay correct for
-covered and DPI-scaled windows. The Node server adds the tool surface, approvals, stable
-element numbers, diffs and Jev.
+The Windows Rust helper reads windows through UI Automation in a single cached request per
+read (supporting scoped subtree reads, cropped screenshots, window actions, clipboard and
+cross-process physical input serialization). The macOS Swift helper uses Accessibility,
+CGEvent input and ScreenCaptureKit. Both act through native accessibility actions first
+and fall back to real mouse and keyboard input only when needed, always reporting how an
+action was delivered. The Node server adds the 16-tool MCP surface, execution queue,
+approvals, stable element numbers, local `wait_for`, diffs, structured receipts, and
+optional Gemini Decision 2 / Jev targeting.
 
 - **Design:** [docs/architecture.md](docs/architecture.md).
 - **Codex Computer Use study and related projects:** [docs/research.md](docs/research.md).
@@ -491,22 +541,22 @@ element numbers, diffs and Jev.
 
 | What you see | What to do |
 |---|---|
-| Repository not found / permission denied | The repository is private: check that your Git credentials have access. |
 | `node` or `npm` not found | Install Node.js 22.18+ and reopen your client so it picks up the new PATH. |
 | Tools missing after installing | Start a new session. Claude Code: `/plugin` → **Installed**, then `/reload-plugins`. OpenCode: `opencode service restart`, then `opencode mcp list`. Antigravity: `agy plugin list` must show **1 MCP server**. Gemini CLI: restart it, then `/mcp`. |
+| `wsl_interop_disabled` / `helper_not_executable` | In WSL2, ensure `[interop] enabled=true` in `/etc/wsl.conf` (then `wsl --shutdown`) and run `chmod +x` on `ocu-win.exe` if needed. |
 | `app_not_approved` | Only in `prompt` or `allowlist` mode: run `open-cu approve <app>.exe`, or `open-cu approval all` to go back to the default. |
 | `app_blocked` | You listed that app in `blockedApps`; do that step yourself or remove it from the list. |
 | `stopped_by_user` | Someone pressed Esc. Tell the agent when to continue. |
-| `user_active` | You kept typing or clicking for several seconds; open-cu waits for you first, then the agent retries. |
-| `target_ambiguous` | Several elements matched. The reply lists them; ask for one by number or describe it more precisely. |
+| `user_active` | You kept typing or clicking for several seconds; open-cu waits for you first, then the agent retries safely. |
+| `target_ambiguous` | Several elements matched. The reply lists them; pick one by `element_index`, pass a structured `selector`, or describe it more precisely. |
 | `Gemini targeting unavailable` / `Jev targeting unavailable` | Run `open-cu gemini status` / `open-cu jev status`; `setup` adds or replaces the key. |
-| `unsupported_platform` | open-cu supports Windows 10/11 and macOS 14+. Linux has no helper yet. |
+| `unsupported_platform` | open-cu supports Windows 10/11 (native and WSL2) and macOS 14+. Native Linux desktop has no helper yet. |
 | `accessibility_permission` / `screen_recording_permission` | Enable the named permission for the host app in macOS Privacy & Security, then restart the MCP session. |
 | `input_guard_unavailable` | Enable Accessibility and, if needed, Input Monitoring for the host app; actions require a working Esc guard. |
 | Your antivirus flags `ocu-win.exe` | It is unsigned and watches for your Esc key to stop the agent. Rebuild it from source with `npm run build:native` if you prefer. |
 
-`open-cu doctor` shows the helper, input guard, approvals, Jev and whether your client
-can show approval prompts.
+`open-cu doctor` (or `open-cu doctor --json`) shows the helper version/protocol/capabilities,
+input guard, approvals, active decision provider, and last connected client.
 
 ## Update or remove
 
@@ -525,34 +575,39 @@ folder to remove them too.
 
 ## Compatibility and status
 
-**v0.2.2 is an early release.** On 11 October 2026, these routes were installed from
-GitHub on Windows 11, each in an isolated profile. The installed server was then
-checked over MCP:
+**v0.2.2** has been installed from GitHub on Windows 11 in isolated profiles and verified
+over MCP across:
 
 - Claude Code 2.1.288
 - Codex CLI 0.160.0
 - OpenCode 2.0.18
+- Antigravity CLI (`agy` 1.5.27)
 - npx and global npm (npm 11.17)
 
-On 10 December 2026, Antigravity CLI 1.5.27 (`agy`) installed the plugin from GitHub and
-from a folder into an isolated profile, and the installed server passed the same MCP
-check. Gemini CLI support follows its documented extension format but has not been
-installed and run yet.
+Gemini CLI support follows its documented extension format (`gemini-extension.json`).
 
-Also verified:
+Test coverage spans:
 
-- 20 unit tests and 8 end-to-end tests that drive a real app through an MCP client.
-- Live runs in Calculator, Windows 11 Notepad and Chrome.
+- **TypeScript unit & MCP contract suites (`npm test`)** — covering state, view rendering,
+  policy hot-reload, helper generation isolation, local wait conditions, Gemini Decision 2
+  & Jev clients, structured selectors, runtime batching, validation, and the full 16-tool
+  MCP contract over an in-memory client/server transport.
+- **Rust unit tests (`cargo test --manifest-path native/windows/Cargo.toml`)** — covering
+  Windows helper protocol v2, input guard, window enumeration, capture, and UIA helpers.
+- **Live desktop E2E suites (`npm run test:e2e`)** — driving isolated WinForms (Windows)
+  and AppKit (macOS) fixtures through a real MCP client, plus live runs in Calculator,
+  Windows 11 Notepad and Chrome.
+- **Local benchmark runner (`npm run bench` / `open-cu bench`)** — measuring batch
+  latency, snapshot counts, helper calls, and response sizes in `--mock` or live fixture mode.
 
-The Codex desktop **Plugins** panel and Claude Desktop's plugin browser have not been
-clicked through yet. macOS support includes a universal helper and an isolated AppKit
-fixture suite. Linux still has no helper. The full evidence and gaps are in
+macOS ships an ad-hoc-signed universal `ocu-mac` binary (protocol v1; protocol v2 parity
+rebuild is pending on a Mac host). Native Linux desktop still has no helper (WSL2 uses
+the Windows helper). Full verification history and known gaps are in
 [docs/compatibility.md](docs/compatibility.md).
 
 The package follows [Agent Plugins 1.0](https://agent-plugins.org/specification), with
 native manifests for Claude Code, Codex, Antigravity and Gemini CLI, and an adapter for
-OpenCode v2. It is not
-published to npm.
+OpenCode v2.
 
 ## Development
 
@@ -569,17 +624,22 @@ npm install
 npm run build:all
 npm run check
 npm test
+cargo test --manifest-path native/windows/Cargo.toml
 npm run test:e2e
+npm run bench -- --mock
 npm run validate
 ```
 
 | Command | Purpose |
 |---|---|
-| `npm run build:all` | Build the host native helper and bundled CLI. The macOS build is universal. Artifacts are committed, so installs need no build. |
-| `npm test` | Unit tests; no desktop needed. |
-| `npm run test:e2e` | Drives the host fixture (WinForms or AppKit) through a real MCP client. Set `OCU_E2E_JEV=1` to include Jev. |
-| `npm run validate` | Manifest, version, skill and artifact consistency. |
-| `node scripts/check-installed.mjs <cli.mjs>` | Connect to an installed copy over MCP. |
+| `npm run build:all` | Build the host native helper and bundled CLI (`dist/cli.mjs`). Artifacts are committed, so installs need no build. |
+| `npm run check` | Type-check with TypeScript 7 (`tsc --noEmit`). |
+| `npm test` | Run TypeScript unit and MCP contract test suites (no desktop needed). |
+| `cargo test --manifest-path native/windows/Cargo.toml` | Run Windows Rust helper unit tests. |
+| `npm run test:e2e` | Drive the host fixture (WinForms or AppKit) through a real MCP client. Set `OCU_E2E_JEV=1` to include Jev. |
+| `npm run bench` | Run the reproducible local benchmark scorecard (`--mock` for synthetic mode, `--json` for machine output). |
+| `npm run validate` | Verify manifest versions, Cargo/Swift sync, skill frontmatter, artifact freshness, and live host helper `ping` provenance. |
+| `node scripts/check-installed.mjs <cli.mjs>` | Connect to an installed copy over MCP and verify version, 16 tools, annotations, and `list_apps`. |
 | `node src/cli.ts <command>` | Run from source without building. |
 
 Contributor notes: [AGENTS.md](AGENTS.md). Design: [docs/architecture.md](docs/architecture.md).
@@ -590,6 +650,6 @@ Contributor notes: [AGENTS.md](AGENTS.md). Design: [docs/architecture.md](docs/a
 
 [MIT](LICENSE). The design draws on public documentation and on studies of
 [openai/codex](https://github.com/openai/codex),
-[ifuryst/open-codex-computer-use](https://github.com/ifuryst/open-codex-computer-use) and
+[iFurySt/open-computer-use](https://github.com/iFurySt/open-computer-use) and
 [amontlabs/lcu](https://github.com/amontlabs/lcu). No OpenAI code is used. See
 [docs/research.md](docs/research.md).

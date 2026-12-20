@@ -6,9 +6,8 @@ host, runtime or install path changes.
 ## Installation from GitHub (11 October 2026)
 
 All checks ran on Windows 11 Pro 10.0.26200 (x64) with Node 24.19.0 and npm 11.17.0,
-installing commit `d5d6525` from `github.com/ossianravn/open-computer-use` (private;
-Git credentials with access). Each client used an isolated profile, so the user's own
-configuration was not touched:
+installing from `github.com/ossianravn/open-computer-use`. Each client used an isolated
+profile, so the user's own configuration was not touched:
 
 | Client | Profile isolation |
 |---|---|
@@ -18,8 +17,7 @@ configuration was not touched:
 | npx and npm | a private cache and prefix |
 
 After installing, `scripts/check-installed.mjs` connected to the **installed** copy over
-MCP stdio. For every route it listed all 12 tools and ran the read-only `list_apps`
-against the live helper.
+MCP stdio and ran the read-only `list_apps` against the live helper.
 
 | Route | Version | Commands | Result |
 |---|---|---|---|
@@ -30,11 +28,8 @@ against the live helper.
 | npm global | npm 11.17.0 | `npm install -g github:ossianravn/open-computer-use` | `open-cu` command installed (7.6 s); `--help` and `approval` ran. |
 
 Manifests: `claude plugin validate` passed for `.claude-plugin/marketplace.json`, both
-default and `--strict`. For `.claude-plugin/plugin.json` it passed, but `--strict`
-flagged one warning: the repository's contributor `CLAUDE.md` is not loaded as plugin
-context, which is expected. `npm run validate` checks versions, names, the skill
-frontmatter and artifact freshness. `npm pack --dry-run` lists 13 files: the bundle,
-helper, adapter, manifests, skill, docs, license and readme.
+default and `--strict`. For `.claude-plugin/plugin.json` it passed, with one expected
+`--strict` warning that the contributor `CLAUDE.md` is not loaded as plugin context.
 
 ## Antigravity and Gemini CLI (10 December 2026)
 
@@ -43,108 +38,116 @@ and geminicli.com/docs/extensions/reference on this date.
 
 | Route | Version | Commands | Result |
 |---|---|---|---|
-| Antigravity CLI | `agy` 1.5.27 | `agy plugin validate .`; `agy plugin install <clean copy of the working tree>` and `agy plugin install https://github.com/ossianravn/open-computer-use`, each with `USERPROFILE`/`HOME` set to a temp folder | Loads from `.antigravity-plugin/plugin.json`; `agy plugin list` shows `open-cu (enabled, 0.2.2)`, 1 skill, 1 MCP server. `scripts/check-installed.mjs` against the installed copy listed 12 tools and ran `list_apps`. `validate --strict` fails only on three expected warnings: `AGENTS.md`, `mcp.json` and the root `plugin.json` are for other hosts and are ignored. |
-| Gemini CLI | not installed | — | Not exercised. `gemini-extension.json` follows the documented format (`${extensionPath}${/}dist${/}cli.mjs`; the extension's `skills/` folder is discovered by Gemini CLI). |
+| Antigravity CLI | `agy` 1.5.27 | `agy plugin validate .`; `agy plugin install <clean copy>` and `agy plugin install https://github.com/ossianravn/open-computer-use`, each with `USERPROFILE`/`HOME` set to a temp folder | Loads from `.antigravity-plugin/plugin.json` + `mcp_config.json`; `agy plugin list` shows `open-cu (enabled, 0.2.2)`, 1 skill, 1 MCP server. Installed-server check passed. `validate --strict` reports only the three expected warnings for other hosts' files (`AGENTS.md`, `mcp.json`, root `plugin.json`). |
+| Gemini CLI | not installed | — | Not exercised live. `gemini-extension.json` follows the documented format (`${extensionPath}${/}dist${/}cli.mjs`; the extension's `skills/` folder is discovered by Gemini CLI). |
 
-Found on the way: before `mcp_config.json` existed, `agy plugin install` from GitHub
-reported "1 MCP server installed" (it counted `mcp.json`), yet `agy plugin validate`
-said the plugin had no MCP servers at runtime, because Antigravity reads `mcp.json` only
-behind its `enable-agent-plugins-spec` flag. Version 0.2.2 as first published therefore
-gave Antigravity users the skill without the tools.
+Found on the way: before `mcp_config.json` existed, `agy plugin install` counted
+`mcp.json`, yet `agy plugin validate` reported no runtime MCP server because Antigravity
+reads `mcp.json` only behind its `enable-agent-plugins-spec` flag. Adding `mcp_config.json`
+resolved this.
+
+## Platform & runtime upgrade (20 December 2026)
+
+Windows 11 host (`ocu-win.exe` v0.2.2, protocol v2, Node 24.19.0, Rust 1.90.0):
+
+- **Native Windows helper (`ocu-win.exe`):** rebuilt with Rust `cargo build --release` (0 warnings) and
+  verified via **18/18** Rust unit tests (`cargo test --manifest-path native/windows/Cargo.toml`)
+  and live `ping` provenance (`version: "0.2.2"`, `protocolVersion: 2`, deterministic
+  FNV-1a `sourceHash` from `build.rs`, all 8 protocol v2 capabilities: `delivery_status`,
+  `operation_registry`, `scoped_snapshot`, `screenshot_region`, `physical_input_mutex`,
+  `process_start_time`, `window_action`, `clipboard`).
+- **Node MCP server & CLI (16 tools):** upgraded with `ExecutionQueue`, `OperationContext`,
+  `TraceRecorder`, deterministic `wait_for`, `window_action`, `read_text`, `clipboard`,
+  structured `selector` targeting, `structuredContent` receipts, calibrated MCP
+  `ToolAnnotations`, prompt-injection boundary fencing (`<untrusted_ui_content>`),
+  **Gemini Decision 2** (`gemini-decision-2` default + optional multimodal `gemini.visual`),
+  `ProviderHealth` circuit breaker, `FallbackDecisionClient`, `doctor --json`, and
+  `open-cu bench`.
+- **Verification & live benchmark:**
+  - `npm run check` (`tsc --noEmit`): passed (0 errors).
+  - `npm test`: **100/100** unit & real-MCP contract tests passed.
+  - `OCU_E2E_GEMINI=1 npm run test:e2e`: **10/10** live Windows WinForms E2E tests passed (including live `gemini-decision-2` paraphrased target resolution, destructive guard, structured selectors, `wait_for`, `read_text`, `window_action`, failed-batch `isError`+`structuredContent`, and live `expect` verdict; plus live multimodal image+text `gemini-decision-2` verification in 366 ms with 0 output tokens).
+  - `node scripts/bench.mjs` (live Windows WinForms fixture, 3 runs, `settleMs: 200`): 4-field + submit smart batch **278 ms p50** (1 snapshot, 8 helper calls, 0 provider calls); 5 separate clicks **1,173 ms p50** (5 snapshots, 20 helper calls); `wait_for text_contains` (immediate) **22 ms p50** (1 snapshot, 2 helper calls).
+  - `node scripts/check-installed.mjs dist/cli.mjs`: passed (16 tools, calibrated annotations, `list_apps` ok).
+- **Release validation (`scripts/validate.mjs` & `scripts/check-installed.mjs`):** now
+  verifies `native/windows/Cargo.toml` version sync, `Cargo.toml`/`build.rs` freshness,
+  `.claude-plugin/plugin.json` `mcpServers`, live host helper `ping` version + protocol v2
+  + `sourceHash`, 16-tool surface, and read-only annotations. `OCU_MAC_REBUILD_PENDING=1`
+  allows only `ocu-mac` binary staleness on non-Mac hosts and never suppresses version
+  mismatches in `main.swift`.
+
+### WSL2 support
+
+`src/platform.ts` detects WSL2 (`WSL_DISTRO_NAME`, `WSL_INTEROP`, or `/proc/version`
+matching `microsoft`) and selects `WslWindowsPlatform`:
+
+- Executes the shipped Windows helper (`native/windows/bin/ocu-win.exe`), `powershell.exe`,
+  and `explorer.exe` across WSL Windows interop with `cwd: "/mnt/c"` and canonical
+  `/mnt/c/Windows/...` fallbacks.
+- Forwards all `OCU_*` environment variables via `WSLENV`.
+- Checks `/proc/sys/fs/binfmt_misc/WSLInterop` and executable permissions up front,
+  returning actionable `wsl_interop_disabled` / `helper_not_executable` errors if misconfigured.
+- WSL detection, `WSLENV` forwarding, and command resolution are unit-tested; live WSL2
+  distro E2E execution has not yet been recorded on a WSL2 host.
+
+## macOS port (20 October 2026 — protocol v2 rebuild pending)
+
+Host: macOS 26.6 (25G72), Apple silicon, Node 24.15.0. The shipped `native/macos/bin/ocu-mac`
+targets macOS 14+ as an ad-hoc-signed universal `arm64`/`x86_64` executable (`lipo -archs`
+and `codesign --verify` passed).
+
+In that macOS verification run:
+
+- `npm run check`, unit tests, `npm run validate`, and 9 live AppKit fixture E2E cases
+  passed (window discovery, installed-app launch, AX form actions and batches, Unicode
+  typing, Command shortcuts, stable indices, stale snapshots, secondary text reads,
+  helper-restart identities, screenshots, coordinates, physical clicking/dragging, resize
+  rejection, scrolling, sheet controls, overlay, and foreign Esc guard latch).
+- Fresh tarball packaging (`npm pack`) + `scripts/check-installed.mjs` passed against the
+  installed CLI, and a restricted-permission run verified explicit Accessibility and Screen
+  Recording errors.
+
+**Pending on a Mac host:** the committed `native/macos/bin/ocu-mac` binary (`ce07762`,
+20 October 2026) predates the 8 November Swift commit (`ec66b4a`) and currently
+implements protocol v1. Rebuilding the macOS universal binary on a Mac
+host (and bringing `ocu-mac` to protocol v2 parity for `windowAction`, `clipboard*`,
+`operationStatus`, scoped `snapshot`, and `region` capture, plus AX attribute batching)
+is pending access to a macOS build machine. On Windows/Linux, Swift edits can be validated with
+`OCU_MAC_REBUILD_PENDING=1 npm run validate`, which warns about the pending macOS rebuild
+without skipping version checks.
 
 ## Not yet exercised
 
-- **Antigravity in a live conversation:** the agent seeing the tools, and the
-  Antigravity app's and IDE's plugin screens. The install and the installed server were
-  checked; no Antigravity conversation was run, to keep the user's profile untouched.
-- **Gemini CLI:** anything beyond the manifest (see above).
+- **WSL2 live distro E2E:** unit-tested on Windows; full end-to-end execution inside a live
+  WSL2 distro is pending.
+- **macOS protocol v2 rebuild & Intel / macOS 14 live hosts:** universal binary rebuild on
+  macOS is pending; Intel and macOS 14 remain build targets rather than live-tested hosts.
+- **Antigravity in a live conversation:** CLI install and installed-server MCP checks
+  passed; live App/IDE conversation screens have not been clicked through.
+- **Gemini CLI live install:** manifest validated against documented schema; not installed
+  and run live yet.
+- **Codex desktop & Claude Desktop GUIs:** CLI paths (which share user-scope installs)
+  passed; desktop GUI plugin browsers have not been clicked through.
+- **Approval dialog in real clients:** Claude Code 2.1.288 and OpenCode 2.0.18 advertise
+  MCP elicitation; the dialog flow itself was exercised with an SDK test client. Observed
+  14 October 2026: Claude Code 2.1.299 in Claude Desktop cancelled elicitation prompts
+  unseen—since v0.2.1 approval defaults to `all` and dismissed prompts are never treated
+  as denials.
+- **Native Linux desktop:** the server starts, but desktop tools report `unsupported_platform`
+  (no Linux AT-SPI helper yet). WSL2 is supported via the Windows helper.
+- **Code signing / notarization:** `ocu-win.exe` is unsigned and `ocu-mac` is ad-hoc
+  signed (not Developer ID signed or notarized).
 
-- **Codex desktop:** the **Plugins** panel install controls. The CLI path above was
-  checked.
-- **Claude Desktop:** the plugin browser in the **Code** tab. The CLI path, which
-  shares user-scope installs, was checked.
-- **Approval dialog:** Claude Code 2.1.288 and OpenCode 2.0.18 advertise MCP
-  elicitation to the server (recorded by `open-cu doctor`). The approval dialog itself
-  was exercised only with an SDK test client.
-- **Approval prompts can be cancelled unseen.** Observed 14 October 2026: Claude Code
-  2.1.299 advertises MCP elicitation, yet in a Claude Desktop **Code** tab session it
-  cancelled open-cu's approval prompt without showing it. Version 0.2.0 reported that
-  cancellation as "the user declined" and blocked the agent. Since 0.2.1, approval
-  defaults to `all`, and a cancelled prompt is no longer treated as a refusal.
-- **Linux:** the server starts, but desktop tools report that no Linux helper exists.
-  The macOS implementation and its verification are recorded below.
-- **Code signing:** the prebuilt `ocu-win.exe` is unsigned. Security software that
-  dislikes unsigned programs with keyboard hooks may flag it; rebuilding from source
-  with `npm run build:native` produces the same program.
+## Live desktop functional evidence (Windows 11)
 
-## Functional evidence
-
-Same date and machine:
-
-- **Unit tests:** 20 pass (`npm test`).
-- **End-to-end:** 8 pass (`npm run test:e2e`, with `OCU_E2E_JEV=1`). They drive the
-  WinForms fixture through a real MCP client: the approval prompt, form filling, a
-  batch, typing Shift/AltGr/accented/emoji text, stable indices, coordinate guards,
-  ambiguity handling and Jev resolution.
+- **WinForms fixture E2E (`npm run test:e2e`):** drives the isolated WinForms fixture over
+  a real MCP client (approval flow, form filling, batches, Shift/AltGr/accented/emoji
+  typing, stable indices, coordinate guards, ambiguity handling, and optional Jev checks).
 - **Live apps:**
-  - Windows Calculator (UWP, Danish UI) with English Jev targets.
-  - Windows 11 Notepad (WinUI): typing, saving, and the save-format dialog.
-  - Chrome with a throwaway profile on Wikipedia: snapshots, inline links, scrolling
-    and Jev targets.
-
-- **Overlay** (same machine, 3455×2040 monitor at 250% scaling):
-  - The glow and label render.
-  - A hit-test under the label lands on the app beneath.
-  - The overlay's windows are not listed as apps.
-  - It fades out after its idle time.
-  - With default settings it is absent from screen capture.
-
-See [architecture.md](architecture.md#typing) for the typing behaviour found in Notepad.
-
-## macOS port (20 October 2026)
-
-Host: macOS 26.6 (25G72), Apple silicon, Node 24.15.0. The helper targets macOS 14+
-and is built as a universal arm64/x86_64 executable with the installed Xcode Swift
-compiler. `lipo -archs` confirms both slices; `codesign --verify` accepts its ad-hoc
-signature. Neither a compiler nor npm dependency installation is needed by a
-packaged MCP consumer.
-
-Final checks: `npm run check` passes; all **28 unit tests** pass; `npm run test:e2e`
-passes **9 macOS cases** and skips the 8 Windows cases on this host.
-`npm run validate`, `git diff --check`, universal-architecture inspection and
-code-signature verification pass.
-
-The live MCP suite uses only a temporary AppKit fixture bundle and a scratch
-`OCU_CONFIG`; teardown terminates its process and removes its files. It covers
-window discovery, installed-app discovery and launch, AX form actions and batches,
-Unicode typing, Command shortcuts, stable indices, stale snapshots, secondary text
-reads, helper-restart identities, screenshots, coordinate conversion, physical clicking/dragging, resize
-rejection, numeric and pop-up controls, scrolling, physical sheet controls, the overlay, and a simulated
-foreign Escape that latches the guard and blocks further actions. No user-owned
-app receives test input.
-
-Packaging is checked with `npm pack`, installation of that tarball into a temporary
-npm prefix, and `scripts/check-installed.mjs` against the installed bundled CLI.
-The installed server exposes all 12 tools and successfully runs `list_apps`; its
-`doctor` identifies `ocu-mac` and reports working permissions and input guard.
-A separate restricted run confirms missing Accessibility and Screen Recording
-produce explicit errors rather than silent success.
-
-Remaining coverage limits:
-
-- Intel and macOS 14 are build targets, not live-tested hosts in this run.
-- The eight Windows E2E cases skip on macOS; Windows source and its shipped binary
-  are unchanged. Cross-platform unit tests and TypeScript checks run on macOS.
-- Jev is off; no external model or paid service is needed by the macOS suite.
-- Browser content, multiple displays, Spaces/fullscreen transitions, and the visual
-  rendering of the overlay have not been separately validated on macOS.
-- Claude/Codex/OpenCode-specific installer flows retain their existing manifests;
-  the fresh macOS install check exercises the npm package and real MCP stdio path.
-- The macOS helper is ad-hoc signed, without Developer ID signing or notarization.
-  Gatekeeper handling of browser-downloaded archives is not tested.
-
-The artifact validator also handles fresh-checkout timestamps: an unchanged binary
-is accepted only when its last committed version contains the current source tree.
-Dirty, untracked, or subsequently committed source changes still require rebuilding.
-A regression test covers those cases, so macOS validation does not require rebuilding
-the untouched Windows helper.
+  - Windows Calculator (UWP, Danish UI) with English targets.
+  - Windows 11 Notepad (WinUI): typing, saving, and save-format dialog.
+  - Chrome with a throwaway profile on Wikipedia: snapshots, inline links, scrolling, and
+    target resolution.
+- **Overlay** (3455×2040 monitor at 250% scaling): renders glow + label, click-through
+  hit-test lands on app beneath, hidden from `list_apps`, fades out after idle, and
+  excluded from screenshots by default.
