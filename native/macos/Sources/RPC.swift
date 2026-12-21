@@ -1,15 +1,82 @@
 import AppKit
 import ApplicationServices
+import Foundation
 
 typealias Object = [String: Any]
 
 struct RPCError: Error {
   let code: String
   let message: String
-  init(_ code: String, _ message: String) {
+  let details: Object?
+
+  init(_ code: String, _ message: String, details: Object? = nil) {
     self.code = code
     self.message = message
+    self.details = details
   }
+
+  func json() -> Object {
+    var obj: Object = ["code": code, "message": message]
+    if let details { obj["details"] = details }
+    return obj
+  }
+}
+
+func onMainSync<T>(_ work: () throws -> T) rethrows -> T {
+  if Thread.isMainThread {
+    return try work()
+  }
+  return try DispatchQueue.main.sync(execute: work)
+}
+
+func epochMs() -> Int64 {
+  Int64((Date().timeIntervalSince1970 * 1000.0).rounded())
+}
+
+func finiteDouble(_ value: Double) -> Double {
+  value.isFinite ? value : 0.0
+}
+
+func sanitizeJSON(_ value: Any) -> Any {
+  if value is NSNull { return NSNull() }
+  if let string = value as? String { return string }
+  // Check exact concrete Swift types before NSNumber because Foundation bridges
+  // NSNumber <-> Bool/Double/Int in `as?` casts (e.g. NSNumber(1) as? Bool == true).
+  let valueType = type(of: value)
+  if valueType == Bool.self { return value }
+  if valueType == Double.self, let double = value as? Double {
+    return double.isFinite ? double : 0.0
+  }
+  if valueType == Float.self, let float = value as? Float {
+    return float.isFinite ? Double(float) : 0.0
+  }
+  if valueType == CGFloat.self, let cgFloat = value as? CGFloat {
+    return cgFloat.isFinite ? Double(cgFloat) : 0.0
+  }
+  if valueType == Int.self || valueType == Int64.self || valueType == Int32.self
+    || valueType == UInt.self || valueType == UInt64.self || valueType == UInt32.self
+  {
+    return value
+  }
+  if let number = value as? NSNumber {
+    if CFGetTypeID(number) == CFBooleanGetTypeID() {
+      return number
+    }
+    let d = number.doubleValue
+    return d.isFinite ? number : 0.0
+  }
+  if let dict = value as? [String: Any] {
+    var out: Object = [:]
+    out.reserveCapacity(dict.count)
+    for (k, v) in dict {
+      out[k] = sanitizeJSON(v)
+    }
+    return out
+  }
+  if let array = value as? [Any] {
+    return array.map(sanitizeJSON)
+  }
+  return String(describing: value)
 }
 
 extension Dictionary where Key == String, Value == Any {
@@ -19,9 +86,15 @@ extension Dictionary where Key == String, Value == Any {
     {
       return n.doubleValue
     }
-    if self[key] == nil, let fallback { return fallback }
+    if (self[key] == nil || self[key] is NSNull), let fallback { return fallback }
     throw RPCError("bad_params", "\(key) must be a finite number.")
   }
+
+  func optionalNumber(_ key: String) throws -> Double? {
+    if self[key] == nil || self[key] is NSNull { return nil }
+    return try number(key)
+  }
+
   func integer(
     _ key: String, default fallback: Int? = nil, range: ClosedRange<Int> = 0...Int(Int32.max)
   ) throws -> Int {
@@ -31,17 +104,43 @@ extension Dictionary where Key == String, Value == Any {
     }
     return Int(n)
   }
+
+  func optionalInteger(
+    _ key: String, range: ClosedRange<Int> = 0...Int(Int32.max)
+  ) throws -> Int? {
+    if self[key] == nil || self[key] is NSNull { return nil }
+    return try integer(key, range: range)
+  }
+
   func string(_ key: String) throws -> String {
     guard let value = self[key] as? String else {
       throw RPCError("bad_params", "\(key) must be a string.")
     }
     return value
   }
-  func point() throws -> CGPoint { CGPoint(x: try number("x"), y: try number("y")) }
+
+  func point() throws -> CGPoint {
+    CGPoint(x: try number("x"), y: try number("y"))
+  }
+
+  func rect() throws -> CGRect {
+    CGRect(
+      x: try number("x"), y: try number("y"),
+      width: try number("width"), height: try number("height")
+    )
+  }
 }
 
 func rectJSON(_ r: CGRect) -> Object {
-  ["x": r.minX, "y": r.minY, "width": r.width, "height": r.height]
+  guard !r.isNull && !r.isInfinite else {
+    return ["x": 0.0, "y": 0.0, "width": 0.0, "height": 0.0]
+  }
+  return [
+    "x": finiteDouble(Double(r.minX)),
+    "y": finiteDouble(Double(r.minY)),
+    "width": finiteDouble(Double(r.width)),
+    "height": finiteDouble(Double(r.height)),
+  ]
 }
 
 func requireAccessibility() throws {
@@ -58,23 +157,88 @@ func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
   return AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success ? value : nil
 }
 
-func elementAttribute(_ element: AXUIElement, _ name: String) -> AXUIElement? {
-  guard let value = attribute(element, name), CFGetTypeID(value) == AXUIElementGetTypeID() else {
-    return nil
+func attributes(_ element: AXUIElement, _ names: [String]) -> [String: CFTypeRef] {
+  guard !names.isEmpty else { return [:] }
+  var values: CFArray?
+  let error = AXUIElementCopyMultipleAttributeValues(element, names as CFArray, [], &values)
+  if error == .notImplemented {
+    var fallback: [String: CFTypeRef] = [:]
+    for name in names {
+      if let value = attribute(element, name) { fallback[name] = value }
+    }
+    return fallback
   }
-  return (value as! AXUIElement)
+  guard error == .success, let items = values as? [AnyObject] else { return [:] }
+  let count = min(names.count, items.count)
+  var result: [String: CFTypeRef] = [:]
+  result.reserveCapacity(count)
+  for i in 0..<count {
+    let value: CFTypeRef = items[i]
+    if value is NSNull { continue }
+    if CFGetTypeID(value) == AXValueGetTypeID(),
+      AXValueGetType(value as! AXValue) == .axError
+    {
+      continue
+    }
+    result[names[i]] = value
+  }
+  return result
 }
 
-func textAttribute(_ element: AXUIElement, _ name: String) -> String {
-  guard let value = attribute(element, name) else { return "" }
+func stringFrom(_ value: CFTypeRef?) -> String {
+  guard let value else { return "" }
   if let text = value as? String { return text }
-  if let n = value as? NSNumber { return n.stringValue }
+  if let n = value as? NSNumber {
+    if CFGetTypeID(n) == CFBooleanGetTypeID() {
+      return n.boolValue ? "1" : "0"
+    }
+    return n.stringValue
+  }
   if let url = value as? URL { return url.absoluteString }
   return ""
 }
 
+func boolFrom(_ value: CFTypeRef?, default fallback: Bool = false) -> Bool {
+  (value as? NSNumber)?.boolValue ?? fallback
+}
+
+func elementFrom(_ value: CFTypeRef?) -> AXUIElement? {
+  guard let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+  return (value as! AXUIElement)
+}
+
+func rectFrom(pos: CFTypeRef?, size: CFTypeRef?) -> CGRect {
+  var point = CGPoint.zero
+  var dimensions = CGSize.zero
+  if let pos, CFGetTypeID(pos) == AXValueGetTypeID() {
+    let axVal = pos as! AXValue
+    if AXValueGetType(axVal) == .cgPoint {
+      _ = AXValueGetValue(axVal, .cgPoint, &point)
+    }
+  }
+  if let size, CFGetTypeID(size) == AXValueGetTypeID() {
+    let axVal = size as! AXValue
+    if AXValueGetType(axVal) == .cgSize {
+      _ = AXValueGetValue(axVal, .cgSize, &dimensions)
+    }
+  }
+  if !point.x.isFinite { point.x = 0 }
+  if !point.y.isFinite { point.y = 0 }
+  if !dimensions.width.isFinite || dimensions.width < 0 { dimensions.width = 0 }
+  if !dimensions.height.isFinite || dimensions.height < 0 { dimensions.height = 0 }
+  return CGRect(origin: point, size: dimensions)
+}
+
+func elementAttribute(_ element: AXUIElement, _ name: String) -> AXUIElement? {
+  elementFrom(attribute(element, name))
+}
+
+func textAttribute(_ element: AXUIElement, _ name: String) -> String {
+  stringFrom(attribute(element, name))
+}
+
 func boolAttribute(_ element: AXUIElement, _ name: String, default fallback: Bool = false) -> Bool {
-  (attribute(element, name) as? NSNumber)?.boolValue ?? fallback
+  boolFrom(attribute(element, name), default: fallback)
 }
 
 func settable(_ element: AXUIElement, _ name: String) -> Bool {
@@ -109,13 +273,6 @@ func setAttribute(_ element: AXUIElement, _ name: String, _ value: CFTypeRef) th
 }
 
 func elementRect(_ element: AXUIElement) -> CGRect {
-  var point = CGPoint.zero
-  var size = CGSize.zero
-  if let v = attribute(element, "AXPosition"), CFGetTypeID(v) == AXValueGetTypeID() {
-    AXValueGetValue(v as! AXValue, .cgPoint, &point)
-  }
-  if let v = attribute(element, "AXSize"), CFGetTypeID(v) == AXValueGetTypeID() {
-    AXValueGetValue(v as! AXValue, .cgSize, &size)
-  }
-  return CGRect(origin: point, size: size)
+  let attrs = attributes(element, ["AXPosition", "AXSize"])
+  return rectFrom(pos: attrs["AXPosition"], size: attrs["AXSize"])
 }

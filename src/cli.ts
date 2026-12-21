@@ -3,9 +3,9 @@
 //
 //   open-cu mcp [--jev|--gemini]                      run the MCP server on stdio
 //   open-cu doctor [--json] [--jev|--gemini]          check the helper, guard, approvals and targeting
-//   open-cu bench [--mock] [--json] [--out <file>]    run deterministic executor benchmarks
+//   open-cu bench [--mock] [--json] [--out <file>] [--compare <baseline.json>]   run deterministic executor benchmarks
 //   open-cu apps [--installed]                        list running (and installed) apps
-//   open-cu state <app> [--window id] [--query words] [--screenshot file.jpg] [--offscreen] [--session name]
+//   open-cu state <app> [--window id] [--query words] [--screenshot file.jpg] [--annotate] [--offscreen] [--session name]
 //   open-cu find <app> <description…> [--limit n] [--jev|--gemini] [--session name]
 //   open-cu call <tool> '<json args>' [--jev|--gemini] [--session name]   run any MCP tool once
 //   open-cu approve <app> | revoke <app> | approval [prompt|allowlist|all] | config
@@ -61,6 +61,7 @@ const VALUE_FLAGS = new Set([
   "resolution",
   "session",
   "out",
+  "compare",
   "runs",
   "settle-ms",
 ]);
@@ -180,9 +181,9 @@ const USAGE = `open-cu ${VERSION}
 Usage:
   open-cu mcp [--gemini|--jev]                        Run the MCP server on stdio
   open-cu doctor [--json] [--gemini|--jev]            Check the helper, input guard, approvals and targeting
-  open-cu bench [--mock] [--json] [--out <file>]      Run executor benchmarks (mock or live WinForms fixture)
+  open-cu bench [--mock] [--json] [--out <file>] [--compare <baseline.json>]   Run executor benchmarks (mock or live WinForms fixture)
   open-cu apps [--installed]                          List running apps and their windows
-  open-cu state <app> [--window <id>] [--query <words>] [--screenshot <file.jpg>] [--offscreen] [--session <name>]
+  open-cu state <app> [--window <id>] [--query <words>] [--screenshot <file.jpg>] [--annotate] [--offscreen] [--session <name>]
   open-cu find <app> <description...> [--limit <n>] [--session <name>]
   open-cu call <tool> '<json args>' [--session <name>]   Run one tool, e.g. call click '{"app":"notepad","target":"File menu"}'
   open-cu call <tool> - [--session <name>]               Same, reading the JSON arguments from stdin
@@ -379,13 +380,17 @@ function runBenchCommand(options: Flags["options"]): void {
   const pkgRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
   const benchScript = join(pkgRoot, "scripts", "bench.mjs");
   if (!existsSync(benchScript)) {
-    throw new Error(`Benchmark script not found at ${benchScript}.`);
+    throw new Error(
+      `Benchmark script not found at ${benchScript}. Run \`npm run bench\` from a source checkout of open-cu.`,
+    );
   }
   const args = [benchScript];
   if (options.has("mock")) args.push("--mock");
   if (options.has("json")) args.push("--json");
   const out = options.get("out");
   if (typeof out === "string") args.push("--out", out);
+  const compare = options.get("compare");
+  if (typeof compare === "string") args.push("--compare", compare);
   const runs = options.get("runs");
   if (typeof runs === "string") args.push("--runs", runs);
   const settleMs = options.get("settle-ms");
@@ -482,12 +487,14 @@ async function main(): Promise<void> {
       case "state": {
         const query = options.get("query");
         const screenshot = options.get("screenshot");
+        const annotate = options.has("annotate");
         print(
           await computer.getAppState({
             app: rest[0],
             ...windowArg,
             ...(typeof query === "string" ? { query } : {}),
-            ...(screenshot ? { include_screenshot: true } : {}),
+            ...(screenshot || annotate ? { include_screenshot: true } : {}),
+            ...(annotate ? { annotate: true } : {}),
             include_offscreen: options.has("offscreen"),
           }),
           typeof screenshot === "string" ? screenshot : undefined,

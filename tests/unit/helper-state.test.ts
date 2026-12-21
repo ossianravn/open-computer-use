@@ -84,6 +84,10 @@ test("HelperClient generation-scoped restart never fails replacement pending cal
     assert.equal(client.generation, 0);
 
     try {
+      // Ensure Gen 1 has booted and recorded spawnNum=1 before triggering its hang.
+      await client.call("guardStatus", {}, { timeoutMs: 3_000 });
+      assert.equal(client.generation, 1);
+
       // Gen 1 hangs -> times out and detaches.
       await assert.rejects(
         client.call("ping", {}, { timeoutMs: 80 }),

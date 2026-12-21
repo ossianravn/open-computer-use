@@ -14,14 +14,14 @@ import type { ApprovalDecision, AskUser } from "./policy.ts";
 import { createFallbackDecisionClient } from "./providers.ts";
 import type { ProgressReporter } from "./runtime.ts";
 
-export const VERSION = "0.2.2";
+export const VERSION = "0.3.0";
 
 function instructions(providerName: string | undefined): string {
   return [
     "open-cu operates desktop apps on the user's computer through their accessibility tree, the way Codex Computer Use does.",
     "Workflow: list_apps → get_app_state(app) → act on element indices with click, set_value, type_text, press_key, scroll, perform_secondary_action, window_action, read_text or clipboard.",
     "Element indices stay valid while the element exists. Actions return only what changed; call get_app_state for the full view.",
-    "Prefer element_index, structured selector ({ role, name, automation_id, within }), or target over coordinates. Coordinates are pixels in the latest screenshot (get_app_state with include_screenshot=true).",
+    "Prefer element_index, structured selector ({ role, name, automation_id, within }), or target over coordinates. Coordinates are pixels in the latest screenshot (get_app_state with include_screenshot=true; add annotate=true for Set-of-Mark numbered element badges matching element_index on unlabeled toolbars or visual UIs).",
     "Use wait_for to wait locally for elements, values, text, focus, or window open/close instead of polling loops.",
     "Chain predictable steps into one perform_actions call; it skips unnecessary snapshots between independent field edits and returns a structured receipt.",
     providerName
@@ -279,11 +279,17 @@ export function createServer(config: Config, options: CreateServerOptions = {}):
   tool(
     "get_app_state",
     "Read an app window: its accessibility tree as indexed lines (`<index> <role> (<states>) <name>, Value: …`), the focused element, " +
-      "and a screenshot when asked for or when the tree is sparse or contains a large opaque canvas. Call this before acting on an app.",
+      "and a screenshot when asked for (or with annotate=true for Set-of-Mark numbered element badges) or when the tree is sparse or contains a large opaque canvas. Call this before acting on an app.",
     {
       app,
       window: windowId,
       include_screenshot: z.boolean().optional().describe("Return a screenshot. Default: auto (sparse tree or opaque canvas, or true when include_tree=false)."),
+      annotate: z
+        .boolean()
+        .optional()
+        .describe(
+          "Draw Set-of-Mark numbered element badges (matching element_index) onto the screenshot for unlabeled icon toolbars and visual grounding. Implies include_screenshot=true unless explicitly false.",
+        ),
       query: z.string().optional().describe("Only show lines containing these words (plus their parents)."),
       include_offscreen: z.boolean().optional().describe("Include elements scrolled out of view."),
       root_element_index: z

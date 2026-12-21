@@ -2,16 +2,15 @@
 // Deterministic local executor benchmark for open-cu.
 //
 // Modes:
-//   node scripts/bench.mjs --mock [--runs N] [--settle-ms MS] [--json] [--out FILE]
-//     Fast CI-safe synthetic executor probe reproducing Section 4.2 scenarios:
-//     separate clicks vs batch clicks vs 10-field smart batch, exact vs structured selector,
-//     semantic resolution cache, and local wait_for.
+//   node scripts/bench.mjs --mock [--runs N] [--settle-ms MS] [--json] [--out FILE] [--compare BASELINE.json]
+//     Fast CI-safe synthetic executor probe reproducing Section 4.2 scenarios plus
+//     Set-of-Mark annotated screenshots and window_action/read_text/clipboard composites.
 //
-//   node scripts/bench.mjs [--runs N] [--json] [--out FILE]
+//   node scripts/bench.mjs [--runs N] [--json] [--out FILE] [--compare BASELINE.json]
 //     Live Windows WinForms fixture mode (uses fixtures/windows/fixture.ps1 with scratch OCU_CONFIG).
 
-import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -21,11 +20,34 @@ import { createPlatform } from "../src/platform.ts";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 
+function readPackageVersion() {
+  try {
+    const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"));
+    return typeof pkg.version === "string" ? pkg.version : "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
+function readGitCommit() {
+  try {
+    const out = execFileSync("git", ["rev-parse", "--short", "HEAD"], {
+      cwd: ROOT,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    return out || null;
+  } catch {
+    return null;
+  }
+}
+
 function parseCli(argv) {
   const opts = {
     mock: false,
     json: false,
     out: undefined,
+    compare: undefined,
     runs: 3,
     settleMs: undefined,
   };
@@ -35,6 +57,8 @@ function parseCli(argv) {
     else if (arg === "--json") opts.json = true;
     else if (arg === "--out" && argv[i + 1]) opts.out = argv[++i];
     else if (arg.startsWith("--out=")) opts.out = arg.slice(6);
+    else if (arg === "--compare" && argv[i + 1]) opts.compare = argv[++i];
+    else if (arg.startsWith("--compare=")) opts.compare = arg.slice(10);
     else if (arg === "--runs" && argv[i + 1]) opts.runs = Math.max(1, Number.parseInt(argv[++i], 10) || 1);
     else if (arg.startsWith("--runs=")) opts.runs = Math.max(1, Number.parseInt(arg.slice(7), 10) || 1);
     else if (arg === "--settle-ms" && argv[i + 1]) opts.settleMs = Math.max(0, Number.parseInt(argv[++i], 10));
@@ -176,6 +200,7 @@ function createMockHarness(settleMs) {
     radio: false,
     clicks: 0,
     status: "Status: ready",
+    clipboard: "initial bench clipboard",
     snapId: 0,
     waitFlipAtSnapshot: 0,
   };
@@ -227,6 +252,12 @@ function createMockHarness(settleMs) {
             state.fields[idx] = params.value ?? "";
             return { ok: true, delivery: "completed", value: state.fields[idx] };
           }
+          if (params.action === "readText") {
+            const text = node?.automationId?.startsWith("field_")
+              ? (state.fields[Number(node.automationId.slice(6)) - 1] ?? "")
+              : (node?.value ?? node?.name ?? "");
+            return { ok: true, delivery: "completed", text };
+          }
           if (params.action === "toggle") {
             state.checked = !state.checked;
             return { ok: true, delivery: "completed" };
@@ -239,6 +270,27 @@ function createMockHarness(settleMs) {
           state.status = `Status: click ${state.clicks}`;
           return { ok: true, delivery: "completed" };
         }
+        case "screenshot": {
+          const annotations = Array.isArray(params?.annotations) ? params.annotations : [];
+          return {
+            data: "AA==",
+            mimeType: "image/jpeg",
+            width: 640,
+            height: 480,
+            scale: 1,
+            origin: win.rect,
+            source: "window",
+            bytes: 2,
+            ...(annotations.length > 0 ? { annotatedCount: annotations.length } : {}),
+          };
+        }
+        case "windowAction":
+          return { ok: true, window: win, closed: params?.action === "close" };
+        case "clipboardGet":
+          return { text: state.clipboard, length: state.clipboard.length };
+        case "clipboardSet":
+          state.clipboard = String(params?.text ?? "");
+          return { ok: true, length: state.clipboard.length };
         default:
           throw new Error(`Unexpected mock helper call: ${method}`);
       }
@@ -442,6 +494,45 @@ async function runMockSuite(opts) {
         return { ...counters, responseBytes: Buffer.byteLength(out.text, "utf8") };
       },
     ],
+    [
+      "Set-of-Mark annotated screenshot (mock)",
+      async () => {
+        const { computer, counters, resetCounters } = createMockHarness(settleMs);
+        resetCounters();
+        const out = await computer.getAppState({ app: "fixture", include_screenshot: true, annotate: true });
+        if (out.isError) throw new Error(`annotated getAppState failed: ${out.text}`);
+        if (!out.structured?.observation?.annotatedCount) {
+          throw new Error(`Expected annotatedCount > 0, got: ${out.text}`);
+        }
+        const imgBytes = (out.images ?? []).reduce((sum, img) => sum + Buffer.byteLength(img.data, "utf8"), 0);
+        return { ...counters, responseBytes: Buffer.byteLength(out.text, "utf8") + imgBytes };
+      },
+    ],
+    [
+      "window_action + read_text + clipboard",
+      async () => {
+        const { computer, state, counters, resetCounters } = createMockHarness(settleMs);
+        state.fields[0] = "Benchmark field value";
+        await computer.getAppState({ app: "fixture" });
+        resetCounters();
+        const actOut = await computer.windowAction({ app: "fixture", action: "activate" });
+        const readOut = await computer.readText({
+          app: "fixture",
+          selector: { role: "Edit", automation_id: "field_1" },
+        });
+        const writeClip = await computer.clipboard({ action: "write", text: "Benchmark field value" });
+        const readClip = await computer.clipboard({ action: "read" });
+        if (actOut.isError || readOut.isError || writeClip.isError || readClip.isError) {
+          throw new Error("window_action + read_text + clipboard scenario failed");
+        }
+        const bytes =
+          Buffer.byteLength(actOut.text, "utf8") +
+          Buffer.byteLength(readOut.text, "utf8") +
+          Buffer.byteLength(writeClip.text, "utf8") +
+          Buffer.byteLength(readClip.text, "utf8");
+        return { ...counters, responseBytes: bytes };
+      },
+    ],
   ];
 
   const results = [];
@@ -449,6 +540,8 @@ async function runMockSuite(opts) {
     results.push(await runScenario(name, opts.runs, fn));
   }
   return {
+    version: readPackageVersion(),
+    gitCommit: readGitCommit(),
     mode: "mock",
     platform: process.platform,
     node: process.version,
@@ -501,6 +594,9 @@ async function runLiveWindowsSuite(opts) {
         providerCalls += t.providerCalls ?? 0;
       }
       responseBytes += Buffer.byteLength(out.text, "utf8");
+      for (const img of out.images ?? []) {
+        responseBytes += Buffer.byteLength(img.data, "utf8");
+      }
     }
     return { snapshots, helperCalls, windowInventories, providerCalls, responseBytes };
   };
@@ -573,6 +669,22 @@ async function runLiveWindowsSuite(opts) {
           return sumTimings([out]);
         },
       ],
+      [
+        "live: get_app_state screenshot (plain)",
+        async () => {
+          const out = await computer.getAppState({ window: hwnd, include_screenshot: true });
+          if (out.isError || !out.images?.length) throw new Error(`Plain screenshot failed: ${out.text}`);
+          return sumTimings([out]);
+        },
+      ],
+      [
+        "live: get_app_state screenshot (Set-of-Mark annotate)",
+        async () => {
+          const out = await computer.getAppState({ window: hwnd, include_screenshot: true, annotate: true });
+          if (out.isError || !out.images?.length) throw new Error(`Annotated screenshot failed: ${out.text}`);
+          return sumTimings([out]);
+        },
+      ],
     ];
 
     const results = [];
@@ -580,6 +692,8 @@ async function runLiveWindowsSuite(opts) {
       results.push(await runScenario(name, opts.runs, fn));
     }
     return {
+      version: readPackageVersion(),
+      gitCommit: readGitCommit(),
       mode: "live-windows",
       platform: process.platform,
       node: process.version,
@@ -605,27 +719,119 @@ async function runLiveWindowsSuite(opts) {
   }
 }
 
+function loadBaseline(filePath) {
+  const raw = readFileSync(filePath, "utf8");
+  const parsed = JSON.parse(raw);
+  if (!parsed || !Array.isArray(parsed.results)) {
+    throw new Error(`Baseline file ${filePath} is not a valid JSON benchmark scorecard (missing results array).`);
+  }
+  return parsed;
+}
+
+function buildComparison(report, baseline, baselinePath) {
+  const baseByName = new Map(baseline.results.map((entry) => [entry.scenario, entry]));
+  const deltas = report.results.map((current) => {
+    const prev = baseByName.get(current.scenario);
+    if (!prev) {
+      return { scenario: current.scenario, matched: false };
+    }
+    return {
+      scenario: current.scenario,
+      matched: true,
+      wallDeltaMs: current.wallMs - prev.wallMs,
+      p50DeltaMs: current.p50Ms - prev.p50Ms,
+      p95DeltaMs: current.p95Ms - prev.p95Ms,
+      snapshotsDelta: current.snapshots - prev.snapshots,
+      helperCallsDelta: current.helperCalls - prev.helperCalls,
+      responseBytesDelta: current.responseBytes - prev.responseBytes,
+    };
+  });
+  return {
+    baselinePath,
+    baselineVersion: baseline.version ?? null,
+    baselineCommit: baseline.gitCommit ?? null,
+    baselineTimestamp: baseline.timestamp ?? null,
+    matchedScenarios: deltas.filter((d) => d.matched).length,
+    deltas,
+  };
+}
+
+function fmtDelta(value) {
+  if (value > 0) return `+${value}`;
+  return String(value);
+}
+
 function formatMarkdown(report) {
+  const versionMeta = `\`v${report.version}\`${report.gitCommit ? ` (\`${report.gitCommit}\`)` : ""}`;
+  const comparison = report.comparison;
+  const deltaByScenario = comparison ? new Map(comparison.deltas.map((d) => [d.scenario, d])) : undefined;
+
   const lines = [
     `# open-cu Executor Benchmark (${report.mode})`,
     "",
-    `- Platform: \`${report.platform}\` · Node \`${report.node}\` · Runs: ${report.runs} · \`settleMs\`: ${report.settleMs} ms`,
+    `- Version: ${versionMeta} · Platform: \`${report.platform}\` · Node \`${report.node}\` · Runs: ${report.runs} · \`settleMs\`: ${report.settleMs} ms`,
     `- Timestamp: ${report.timestamp}`,
-    "",
-    "| Scenario | Wall (ms) | p50 (ms) | p95 (ms) | Snapshots | Helper calls | Window inv. | Provider calls | Response bytes |",
-    "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
   ];
-  for (const r of report.results) {
+  if (comparison) {
+    const baseTag = [
+      comparison.baselineVersion ? `v${comparison.baselineVersion}` : null,
+      comparison.baselineCommit ? comparison.baselineCommit : null,
+    ]
+      .filter(Boolean)
+      .join(" @ ");
     lines.push(
-      `| ${r.scenario} | ${r.wallMs} | ${r.p50Ms} | ${r.p95Ms} | ${r.snapshots} | ${r.helperCalls} | ${r.windowInventories} | ${r.providerCalls} | ${r.responseBytes} |`,
+      `- Baseline: \`${comparison.baselinePath}\`${baseTag ? ` (${baseTag})` : ""} · Matched scenarios: ${comparison.matchedScenarios}/${report.results.length}`,
     );
   }
+  lines.push("");
+
+  if (comparison) {
+    lines.push(
+      "| Scenario | Wall (ms) | p50 (ms) | Δ p50 (ms) | p95 (ms) | Snapshots | Δ Snapshots | Helper calls | Window inv. | Provider calls | Response bytes |",
+      "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+    );
+  } else {
+    lines.push(
+      "| Scenario | Wall (ms) | p50 (ms) | p95 (ms) | Snapshots | Helper calls | Window inv. | Provider calls | Response bytes |",
+      "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+    );
+  }
+
+  for (const r of report.results) {
+    if (deltaByScenario) {
+      const d = deltaByScenario.get(r.scenario);
+      const p50Col = d?.matched ? fmtDelta(d.p50DeltaMs) : "new";
+      const snapCol = d?.matched ? fmtDelta(d.snapshotsDelta) : "new";
+      lines.push(
+        `| ${r.scenario} | ${r.wallMs} | ${r.p50Ms} | ${p50Col} | ${r.p95Ms} | ${r.snapshots} | ${snapCol} | ${r.helperCalls} | ${r.windowInventories} | ${r.providerCalls} | ${r.responseBytes} |`,
+      );
+    } else {
+      lines.push(
+        `| ${r.scenario} | ${r.wallMs} | ${r.p50Ms} | ${r.p95Ms} | ${r.snapshots} | ${r.helperCalls} | ${r.windowInventories} | ${r.providerCalls} | ${r.responseBytes} |`,
+      );
+    }
+  }
+
+  if (comparison) {
+    const matched = comparison.deltas.filter((d) => d.matched);
+    const totalP50Delta = matched.reduce((sum, d) => sum + d.p50DeltaMs, 0);
+    const totalSnapDelta = matched.reduce((sum, d) => sum + d.snapshotsDelta, 0);
+    lines.push(
+      "",
+      `Comparison summary (${matched.length} matched scenario(s)): total Δ p50 = ${fmtDelta(totalP50Delta)} ms, total Δ snapshots = ${fmtDelta(totalSnapDelta)}.`,
+    );
+  }
+
   return `${lines.join("\n")}\n`;
 }
 
 async function main() {
   const opts = parseCli(process.argv.slice(2));
+  const baseline = opts.compare ? loadBaseline(opts.compare) : undefined;
   const report = opts.mock ? await runMockSuite(opts) : await runLiveWindowsSuite(opts);
+  if (baseline && opts.compare) {
+    report.comparison = buildComparison(report, baseline, opts.compare);
+  }
   const output = opts.json ? `${JSON.stringify(report, null, 2)}\n` : formatMarkdown(report);
   if (opts.out) {
     writeFileSync(opts.out, output, "utf8");

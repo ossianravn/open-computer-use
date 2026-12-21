@@ -5,7 +5,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { DEFAULT_CONFIG } from "../../src/config.ts";
 import type { Platform } from "../../src/platform.ts";
 import type { HelperMethods } from "../../src/protocol.ts";
-import { createServer } from "../../src/server.ts";
+import { createServer, VERSION } from "../../src/server.ts";
 import { form, snapshot, windowInfo } from "./helpers.ts";
 
 const EXPECTED_TOOLS = [
@@ -85,6 +85,21 @@ function createMockPlatform() {
           clipboardText = p.text;
           return { ok: true, length: p.text.length } as HelperMethods[M]["result"];
         }
+        case "screenshot": {
+          const p = params as HelperMethods["screenshot"]["params"];
+          const w = p.hwnd === 200 ? win200 : win100;
+          const count = p.annotations?.length ?? 0;
+          return {
+            data: "AA==",
+            mimeType: "image/jpeg",
+            width: 800,
+            height: 600,
+            scale: 1,
+            origin: p.region ?? w.rect,
+            source: "window",
+            ...(count > 0 ? { annotatedCount: count } : {}),
+          } as HelperMethods[M]["result"];
+        }
         default:
           throw new Error(`Unexpected helper call in MCP contract test: ${method}`);
       }
@@ -155,6 +170,25 @@ test("MCP contract: all 16 tools are registered with calibrated ToolAnnotations"
     assert.equal(byName.get("scroll")?.annotations?.destructiveHint, false);
     assert.equal(byName.get("set_value")?.annotations?.idempotentHint, true);
     assert.equal(byName.get("window_action")?.annotations?.destructiveHint, true);
+
+    assert.equal(VERSION, "0.3.0");
+    assert.equal(client.getServerVersion()?.version, VERSION);
+    const getStateSchema = byName.get("get_app_state")?.inputSchema as
+      | { properties?: Record<string, { type?: string; description?: string }> }
+      | undefined;
+    assert.equal(getStateSchema?.properties?.annotate?.type, "boolean");
+    assert.match(getStateSchema?.properties?.annotate?.description ?? "", /Set-of-Mark/);
+
+    const annotated = await client.callTool({
+      name: "get_app_state",
+      arguments: { window: 100, annotate: true },
+    });
+    assert.notEqual(annotated.isError, true);
+    const content = annotated.content as { type: string; text?: string }[];
+    assert.equal(content.filter((part) => part.type === "image").length, 1);
+    assert.match(content[0]?.text ?? "", /Set-of-Mark: \d+ numbered badges/);
+    const obs = (annotated.structuredContent as { observation?: { annotatedCount?: number } } | undefined)?.observation;
+    assert.ok(typeof obs?.annotatedCount === "number" && obs.annotatedCount > 0);
   } finally {
     await close();
   }

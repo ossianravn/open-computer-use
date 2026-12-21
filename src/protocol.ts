@@ -88,6 +88,12 @@ export type RawSnapshot = {
   walkMs?: number;
 };
 
+export type ScreenshotAnnotation = {
+  index: number;
+  rect: Rect;
+  role?: string;
+};
+
 export type Screenshot = {
   data: string;
   mimeType: string;
@@ -102,6 +108,7 @@ export type Screenshot = {
   captureMs?: number;
   encodeMs?: number;
   bytes?: number;
+  annotatedCount?: number;
 };
 
 export type ElementActionResult = {
@@ -253,7 +260,14 @@ export type HelperMethods = {
     result: { ok: true; foreground: boolean; delivery?: DeliveryState; elapsedMs?: number; queueWaitMs?: number };
   };
   screenshot: {
-    params: { hwnd?: number; maxEdge?: number; format?: "jpeg" | "png"; quality?: number; region?: Rect };
+    params: {
+      hwnd?: number;
+      maxEdge?: number;
+      format?: "jpeg" | "png";
+      quality?: number;
+      region?: Rect;
+      annotations?: ScreenshotAnnotation[];
+    };
     result: Screenshot;
   };
   guardStatus: { params: Record<string, never>; result: GuardStatus };

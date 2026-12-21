@@ -28,11 +28,11 @@
                  ▼                                              ▼
  ┌─── ocu-win.exe (native/windows, Rust) ───┐  ┌── ocu-mac (native/macos, Swift) ──┐
  │ Also launched from WSL2 via WSL interop  │  │ macOS 14+ universal (arm64/x86_64)│
- │ uia.rs          cached/scoped UIA + pool │  │ Accessibility.swift  AX tree/acts │
- │ input.rs        SendInput, mutex, clipb. │  │ Input.swift          CGEvent      │
- │ capture.rs      PrintWindow, region crop │  │ Capture.swift        SCK capture  │
+ │ uia.rs          cached/scoped UIA + pool │  │ Accessibility.swift  AX batch/pool│
+ │ input.rs        SendInput, mutex, clipb. │  │ Input.swift          CGEvent/flock│
+ │ capture.rs      PrintWindow, crop, SoM   │  │ Capture.swift        SCK/crop/SoM │
  │ guard.rs        LL hooks: Esc + back-off │  │ InputGuard (tap)     Esc + back-off│
- │ overlay.rs      layered glow + pill      │  │ Overlay.swift        NSPanel glow │
+ │ overlay.rs      layered glow + pill      │  │ Overlay.swift        NSPanel reuse│
  │ windows_enum.rs inventory, windowAction  │  │ Windows.swift + Applications.swift│
  │ build.rs        FNV-1a OCU_SOURCE_HASH   │  │                                   │
  └──────────────────────────────────────────┘  └───────────────────────────────────┘
@@ -58,7 +58,7 @@ compatible (feature presence is advertised in `ping.capabilities`).
 
 | Method | Purpose |
 |---|---|
-| `ping` | Protocol v2 provenance and capabilities: `version`, `protocolVersion` (`2` on Windows), `platform`, `arch`, `sourceHash` (64-bit FNV-1a over `Cargo.toml` + `src/*.rs` from `build.rs`), `pid`, `guardEnabled`, `capabilities[]`, and on macOS `permissions` (`accessibility`, `screenRecording`, `inputMonitoring`). |
+| `ping` | Protocol v2 provenance and capabilities: `version`, `protocolVersion` (`2`), `platform`, `arch`, `sourceHash` (Windows: 64-bit FNV-1a over `Cargo.toml` + `src/*.rs` from `build.rs`), `pid`, `guardEnabled`, `capabilities[]` (including `screenshot_annotate`), and on macOS `permissions` (`accessibility`, `screenRecording`, `inputMonitoring`). |
 | `installedApps` | macOS-only discovery of installed `.app` bundles (Windows/WSL2 queries Start menu apps via PowerShell). |
 | `launchApp {id}` | macOS-only `NSWorkspace` launch by bundle id, returning `{ok: true, pid}`. |
 | `listWindows {includeAll?}` | Top-level windows: title, class, pid, `processStartTime` (for PID/HWND reuse detection), process name, exe path, macOS `bundleId`, frame, minimized/maximized/enabled/foreground, owner, `appWindow`, DPI. UWP frames report the hosted app's process. |
@@ -71,7 +71,7 @@ compatible (feature presence is advertised in `ping.capabilities`).
 | `windowAction {hwnd, action, x?, y?, width?, height?}` | Native window management: `activate`, `minimize`, `maximize`, `restore`, `close`, `move`, `resize`. |
 | `clipboardGet {maxLength?}`, `clipboardSet {text}` | Read or write the OS clipboard natively (the Node server wraps read output in `<untrusted_ui_content>` boundaries). |
 | `click`, `moveMouse`, `drag`, `scroll`, `typeText`, `pressKey` | Physical input serialized via a cross-process Windows named mutex (`Local\open-cu-physical-input-v1`), with RAII held-modifier/button/cursor cleanup, foreground & occlusion checks (including transient popups), cooperative Esc interruption, `delivery` state (`not_started` \| `partial` \| `completed`), `verification` (`verified` \| `unverified` \| `unavailable`), `queueWaitMs`, and `elapsedMs`. |
-| `screenshot {hwnd?, maxEdge?, format?, quality?, region?}` | Base64 PNG/JPEG image plus `origin`, `scale` (screen = origin + image × scale), optional `region` crop, `source` (`window` \| `screen`), `fallbackReason` (`print_window_failed` \| `blank_frame`), `capturedAtMs`, `captureMs`, `encodeMs`, and `bytes`. |
+| `screenshot {hwnd?, maxEdge?, format?, quality?, region?, annotations?}` | Base64 PNG/JPEG image plus `origin`, `scale` (screen = origin + image × scale), optional `region` crop, optional `annotations` (`ScreenshotAnnotation[]`: `{index, rect, role?}`) rendered natively as role-colored Set-of-Mark bounding boxes and numbered badges in Rust and Swift, `annotatedCount` (omitted when `0`), `source` (`window` \| `screen`), `fallbackReason` (`print_window_failed` \| `blank_frame`), `capturedAtMs`, `captureMs`, `encodeMs`, and `bytes`. |
 | `overlayShow {hwnd, label, idleMs?}`, `overlayHide` | Show/refresh or immediately hide the blue screen-edge glow and activity pill. |
 | `guardStatus`, `clearStop` | Physical-input guard status (`enabled`, `keyboardEnabled`, `mouseEnabled`, `lastPhysicalInputMsAgo`, `lastEscMsAgo`, `stopped`) and stop reset. |
 
@@ -93,10 +93,12 @@ Error codes are stable strings (`element_unavailable`, `element_disabled`, `stal
   mutex (`Local\open-cu-physical-input-v1`, recovering cleanly from `WAIT_ABANDONED`) and
   guarantees modifier keys, mouse buttons, and cursor position are released on any error
   or Esc abort.
-- **`PrintWindow(PW_RENDERFULLCONTENT)` with RAII GDI.** Captures the window's own
-  pixels without leaking overlapping windows, restores `SelectObject` before `GetDIBits`,
-  supports optional `region` cropping, and reports explicit `fallbackReason` whenever
-  screen fallback is needed.
+- **`PrintWindow(PW_RENDERFULLCONTENT)` with RAII GDI & Set-of-Mark rendering.** Captures
+  the window's own pixels without leaking overlapping windows, restores `SelectObject`
+  before `GetDIBits`, supports optional `region` cropping, renders post-resize Set-of-Mark
+  numbered element badges (`annotations`) with built-in 5×7 bitmap digits and overlap
+  avoidance (zero extra crates), and reports explicit `fallbackReason` whenever screen
+  fallback is needed.
 - **Per-monitor DPI awareness (`PER_MONITOR_AWARE_V2`)** so UIA rectangles, window rects,
   `SendInput`, and screenshots share one physical-pixel coordinate space.
 - **Bounded MTA worker pool & operation registry.** Blocking UIA actions run on a
@@ -264,24 +266,50 @@ and `/proc/version`), `selectPlatform()` instantiates `WslWindowsPlatform`:
 
 ## macOS helper
 
-`native/macos/Sources/` implements the NDJSON helper protocol in Swift using public macOS
-APIs (`AXUIElement`, `CGEvent`, `ScreenCaptureKit`, `NSWorkspace`, `NSPanel`).
-`npm run build:native` on macOS produces an ad-hoc-signed universal `native/macos/bin/ocu-mac`
-(`arm64` + `x86_64`, macOS 14+). `OCU_MACOS_HELPER` can point to a local build.
+`native/macos/Sources/` implements the NDJSON protocol v2 helper in Swift 5 using public
+macOS APIs (`AXUIElement`, `CGEvent`, `ScreenCaptureKit`, `Carbon.HIToolbox`,
+`NSWorkspace`, `NSPanel`). `npm run build:native` on macOS produces an ad-hoc-signed
+universal `native/macos/bin/ocu-mac` (`arm64` + `x86_64`, macOS 14+). `OCU_MACOS_HELPER`
+can point to a local build.
 
-- **Windows & ownership:** Core Graphics window IDs paired with `NSRunningApplication`
-  process/bundle identities and frame/title-matched AX windows.
-- **Accessibility & guard:** native AX actions preferred over mouse input; listen-only
-  event tap enforces the Esc stop guard (actions fail closed if the guard cannot start);
-  `ping` reports `accessibility`, `screenRecording`, and `inputMonitoring` preflight status.
-- **Screenshots & overlay:** ScreenCaptureKit captures windows independently of overlapping
-  windows (`scale` = display points per image pixel); nonactivating click-through `NSPanel`
-  strips render the overlay.
-- **Protocol v2 status:** the shipped `ocu-mac` binary currently implements protocol v1
-  (`installedApps`, `launchApp`, `snapshot`, `elementAction`, physical input, screenshots,
-  overlay, guard); protocol v2 helper additions (`windowAction`, `clipboard*`, `operationStatus`,
-  scoped `snapshot`, `region` capture) degrade cleanly on Node and will be compiled into
-  `ocu-mac` on a Mac host.
+- **Windows, display metrics & AX context reuse (`Windows.swift`):** Core Graphics window
+  IDs paired with `NSRunningApplication` process/bundle identities, `processStartTime`,
+  and frame/title-matched AX windows. Display bounds and scale use thread-safe CoreGraphics
+  queries (`CGGetActiveDisplayList`, `CGDisplayBounds`, `CGDisplayCopyDisplayMode`)
+  instead of touching AppKit `NSScreen` off the main thread. Application `AXUIElement`
+  handles (and `AXManualAccessibility`) are cached per `(pid, launchTime)` and window AX
+  elements are reused across multi-step operations. Implements `windowAction` (`activate`,
+  `minimize`, `maximize`, `restore`, `close`, `move`, `resize`).
+- **Accessibility batching & `OperationRegistry` (`Accessibility.swift`, `RPC.swift`):**
+  Fetches scalar AX properties in one IPC call per element via
+  `AXUIElementCopyMultipleAttributeValues` (skipping `.axError` values), bounds
+  `AXChildren` reads, sanitizes non-finite numbers before JSON serialization (with a
+  guaranteed valid JSON error fallback), sets a system-wide AX messaging timeout, and
+  supports scoped `snapshot` (`rootElementId`, `snapshotId`, `timeoutMs`). Blocking
+  `elementAction` calls run behind a bounded 16-worker concurrency gate tracked in a
+  64-entry `OperationRegistry` (`operationStatus`, `listOperations`) returning `pending` +
+  `opId` when dialogs block.
+- **Physical input, guard & clipboard (`Input.swift`):** Prefers native AX actions over
+  mouse input; a listen-only event tap enforces the Esc stop guard (actions fail closed if
+  the guard cannot start) and `ping` reports `accessibility`, `screenRecording`, and
+  `inputMonitoring` preflight status. Serializes physical input across processes via a
+  `flock()` mutex (`PhysicalInputLease`), translates semantic keyboard shortcuts through
+  the active keyboard layout via `UCKeyTranslate` on the main thread (including trailing
+  `+` chords), sends Return/Tab via virtual keycodes, tracks truthful `delivery` /
+  `verification` / `completedChars`, and implements `clipboardGet` / `clipboardSet` via
+  `NSPasteboard.general` on the main thread.
+- **Screenshots & reusable overlay (`Capture.swift`, `Overlay.swift`):** `ScreenCaptureKit`
+  captures windows independently of overlapping windows under a unified capture deadline
+  (`scale` = display points per image pixel), supporting optional `region` cropping and
+  Set-of-Mark `annotations` (role-colored bounding boxes and numbered badges returning
+  `annotatedCount`) plus capture/encode telemetry. `Overlay.swift` reuses its 4 edge + 1
+  banner nonactivating click-through `NSPanel`s across `show`/`hide` cycles and honors
+  `OCU_OVERLAY_CAPTURE=1`.
+- **Protocol v2 build status:** `native/macos/Sources/` has full `v0.3.0` protocol v2
+  parity and Set-of-Mark rendering, while the committed `native/macos/bin/ocu-mac` binary
+  (built from the earlier protocol v1 tree) is awaiting universal binary rebuild
+  (`npm run build:native`) and live E2E verification on a macOS 14+ contributor host. Older
+  v1 helpers degrade cleanly on Node via `ping.capabilities` feature negotiation.
 
 API references: [AXIsProcessTrusted](https://developer.apple.com/documentation/applicationservices/1460720-axisprocesstrusted),
 [CGEvent](https://developer.apple.com/documentation/coregraphics/cgevent),

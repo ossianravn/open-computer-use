@@ -146,6 +146,15 @@ test("coordinates need a screenshot, then map onto the window", { skip: !windows
   assert.match(state.text, /Screenshot: \d+×\d+ px/);
 });
 
+test("Set-of-Mark annotate=true draws numbered element badges on live screenshots", { skip: !windows }, async () => {
+  const state = await call("get_app_state", { app: title, include_screenshot: true, annotate: true });
+  assert.equal(state.isError, false, state.text);
+  assert.equal(state.images, 1);
+  assert.match(state.text, /Screenshot: \d+×\d+ px \(Set-of-Mark: \d+ numbered badges matching element_index\)/);
+  const obs = state.structured?.observation as { annotatedCount?: number } | undefined;
+  assert.ok(typeof obs?.annotatedCount === "number" && obs.annotatedCount > 0, `Expected annotatedCount > 0, got ${JSON.stringify(obs)}`);
+});
+
 test("vague targets do nothing and list candidates", { skip: !windows }, async () => {
   const vague = await call("click", { app: title, target: "button" });
   assert.equal(vague.isError, true);

@@ -24,7 +24,9 @@ Esc.
 2. **Inspect narrowly:** call `get_app_state(app)` to read indexed lines
    (`12 button (disabled) Save, Shortcut: Ctrl+S, ID: saveButton`). On large windows, narrow
    the read with `query`, `root_element_index`, `max_chars`, or call `find_element` instead
-   of pulling the whole tree.
+   of pulling the whole tree. Pass `annotate: true` to draw Set-of-Mark numbered badges
+   matching `element_index` onto the screenshot for unlabeled icon toolbars or visual
+   grounding.
 3. **Target cleanly (in order of preference):**
    - `element_index`: fastest and exact once you have read the window; indices stay valid
      across refreshes while the element exists.
@@ -34,7 +36,8 @@ Esc.
    - `target`: short natural-language description (`"the Save button"`), resolved locally
      or via Gemini Decision 2 / Jev when enabled.
    - `(x, y)` coordinates: last resort for canvases, games, or custom-drawn controls after
-     calling `get_app_state(include_screenshot: true)`.
+     calling `get_app_state(include_screenshot: true)` (or `annotate: true` for numbered
+     element badges).
 4. **Act with the right tool:**
    - `click`, `set_value` (replaces fields, combo boxes, sliders and verifies readback),
      `type_text`, `press_key`, `scroll`, `drag`, `perform_secondary_action` (Expand,
@@ -42,7 +45,7 @@ Esc.
    - `window_action`: `activate`, `minimize`, `maximize`, `restore`, `close`, `move`, or
      `resize` windows directly instead of clicking window chrome.
    - `read_text`: read full text from an element or document without mutating anything.
-   - `clipboard`: `get` or `set` the OS clipboard when copying or pasting large content.
+   - `clipboard`: `read` or `write` the OS clipboard (`action: "read"` or `"write"`) when copying or pasting large content.
    - `perform_actions`: batch predictable multi-step sequences (including `wait` and
      `wait_for` steps) into one call so open-cu skips redundant intermediate snapshots and
      reports one combined diff plus per-step receipts.

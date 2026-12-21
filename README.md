@@ -2,7 +2,7 @@
 
 ![open-cu: computer use for every agent. Claude Code, Codex, OpenCode, Antigravity, Gemini CLI and any MCP client on Windows, macOS and WSL2.](docs/assets/header.jpg)
 
-[![Version 0.2.2](https://img.shields.io/badge/version-v0.2.2-D4572A)](#compatibility-and-status) [![Claude Code plugin](https://img.shields.io/badge/Claude_Code-plugin-D97757?logo=claude&logoColor=white)](#claude-code) [![Codex plugin](https://img.shields.io/badge/Codex-plugin-202020)](#codex) [![OpenCode v2 plugin](https://img.shields.io/badge/OpenCode_v2-plugin-343434)](#opencode-v2) [![Antigravity plugin](https://img.shields.io/badge/Antigravity-plugin-4285F4)](#antigravity) [![Gemini CLI extension](https://img.shields.io/badge/Gemini_CLI-extension-8E75B2)](#gemini-cli) [![Any MCP client](https://img.shields.io/badge/MCP-any_client-5A5A5A)](#any-other-mcp-client) [![Windows 10/11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4)](#install) [![macOS 14+](https://img.shields.io/badge/macOS-14%2B-000000?logo=apple&logoColor=white)](#install) [![Node.js 22.18+](https://img.shields.io/badge/Node.js-22.18%2B-5FA04E?logo=nodedotjs&logoColor=white)](#install) [![MIT license](https://img.shields.io/badge/license-MIT-3568C8)](LICENSE)
+[![Version 0.3.0](https://img.shields.io/badge/version-v0.3.0-D4572A)](#compatibility-and-status) [![Claude Code plugin](https://img.shields.io/badge/Claude_Code-plugin-D97757?logo=claude&logoColor=white)](#claude-code) [![Codex plugin](https://img.shields.io/badge/Codex-plugin-202020)](#codex) [![OpenCode v2 plugin](https://img.shields.io/badge/OpenCode_v2-plugin-343434)](#opencode-v2) [![Antigravity plugin](https://img.shields.io/badge/Antigravity-plugin-4285F4)](#antigravity) [![Gemini CLI extension](https://img.shields.io/badge/Gemini_CLI-extension-8E75B2)](#gemini-cli) [![Any MCP client](https://img.shields.io/badge/MCP-any_client-5A5A5A)](#any-other-mcp-client) [![Windows 10/11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4)](#install) [![macOS 14+](https://img.shields.io/badge/macOS-14%2B-000000?logo=apple&logoColor=white)](#install) [![Node.js 22.18+](https://img.shields.io/badge/Node.js-22.18%2B-5FA04E?logo=nodedotjs&logoColor=white)](#install) [![MIT license](https://img.shields.io/badge/license-MIT-3568C8)](LICENSE)
 
 **Let your coding agent use the apps on your computer.**
 
@@ -260,7 +260,7 @@ Antigravity's app, IDE and `agy` CLI share one plugin folder
    agy plugin list
    ```
 
-**Ready when** the list shows `open-cu (enabled, 0.2.2)` with **1 skill, 1 MCP server**.
+**Ready when** the list shows `open-cu (enabled, 0.3.0)` with **1 skill, 1 MCP server**.
 Start a new conversation; `/mcp` lists `open-cu`. Continue with
 [First steps](#first-steps).
 
@@ -307,6 +307,7 @@ configuration. Most clients use this `mcpServers` shape; some name the key diffe
 ```
 
 The first start downloads open-cu (about 10 seconds); later starts reuse npm's cache.
+You can also invoke the published npm package directly (`"args": ["--yes", "@ossianravn/open-cu", "mcp"]`).
 For agents that also load skills, copy [skills/open-cu/SKILL.md](skills/open-cu/SKILL.md)
 into the client's skills folder.
 
@@ -314,6 +315,8 @@ into the client's skills folder.
 over between calls. For example, to read Calculator's window:
 
 ```sh
+npx --yes @ossianravn/open-cu state calculator
+# or directly from GitHub:
 npx --yes github:ossianravn/open-computer-use state calculator
 ```
 
@@ -349,16 +352,19 @@ time to stop it.
 > command installed once:
 >
 > ```sh
+> npm install -g @ossianravn/open-cu
+> # or directly from GitHub:
 > npm install -g github:ossianravn/open-computer-use
 > ```
 >
 > Or skip the install and start each command with
-> `npx --yes github:ossianravn/open-computer-use` instead of `open-cu`.
+> `npx --yes @ossianravn/open-cu` (or `npx --yes github:ossianravn/open-computer-use`)
+> instead of `open-cu`.
 >
 > Useful commands:
 >
 > - `open-cu doctor` (or `open-cu doctor --json`) checks the helper, guard, permissions, approvals, and targeting provider.
-> - `open-cu bench` runs the built-in local performance scorecard (`--mock` for no-desktop CI checks).
+> - `open-cu bench` runs the built-in local performance scorecard (`--mock` for no-desktop CI checks, `--compare <baseline.json>` for regression diffs).
 > - `open-cu approval all` approves every app.
 > - `open-cu approval prompt` goes back to asking.
 
@@ -435,7 +441,7 @@ More detail in [docs/jev.md](docs/jev.md).
 |---|---|
 | `list_apps` | Open apps and their windows; `include_installed` adds installed apps *(read-only)* |
 | `launch_app` | Start an app by installed name (localized names work), program name or path |
-| `get_app_state` | Read a window as numbered lines (`query`, `root_element_index`, `max_chars`, `region`), plus a screenshot when needed *(read-only)* |
+| `get_app_state` | Read a window as numbered lines (`query`, `root_element_index`, `max_chars`, `region`), plus plain or Set-of-Mark numbered-badge screenshots (`annotate: true`) *(read-only)* |
 | `find_element` | Rank the elements matching a description or structured `selector`, without acting *(read-only)* |
 | `click` | By `element_index`, structured `selector`, `target` description, or screenshot `(x, y)` |
 | `set_value` | Replace a field, combo box or slider value, and verify that it took |
@@ -448,10 +454,14 @@ More detail in [docs/jev.md](docs/jev.md).
 | `wait_for` | Wait locally with adaptive polling (0 model calls) for element, value, text, focus or window conditions *(read-only)* |
 | `window_action` | Manage windows directly: `activate`, `minimize`, `maximize`, `restore`, `close`, `move`, `resize` |
 | `read_text` | Read full text from an element or document, fenced in `<untrusted_ui_content>` boundaries *(read-only)* |
-| `clipboard` | Read (`get`, fenced) or write (`set`) the OS clipboard |
+| `clipboard` | Read (`action: "read"`, fenced) or write (`action: "write"`) the OS clipboard |
 
 Highlights across the tool surface:
 
+- **Set-of-Mark numbered screenshots (`annotate: true`).** Pass `annotate: true` to
+  `get_app_state` (or `open-cu state <app> --annotate`) to draw crisp role-colored
+  bounding boxes and numbered badges matching `element_index` onto the screenshot—ideal
+  for unlabeled icon toolbars and visual grounding.
 - **Structured `selector` targeting (0 model calls).** Pass
   `selector: { role, name, name_contains, automation_id, within, value, enabled }` on
   action, `find_element`, `read_text`, and `wait_for` calls for deterministic targeting
@@ -526,9 +536,9 @@ your agent ──MCP──▶ open-cu (Node) ──▶ native helper (NDJSON ove
 ```
 
 The Windows Rust helper reads windows through UI Automation in a single cached request per
-read (supporting scoped subtree reads, cropped screenshots, window actions, clipboard and
-cross-process physical input serialization). The macOS Swift helper uses Accessibility,
-CGEvent input and ScreenCaptureKit. Both act through native accessibility actions first
+read (supporting scoped subtree reads, cropped and Set-of-Mark annotated screenshots,
+window actions, clipboard and cross-process physical input serialization). The macOS Swift
+helper uses Accessibility, CGEvent input and ScreenCaptureKit. Both act through native accessibility actions first
 and fall back to real mouse and keyboard input only when needed, always reporting how an
 action was delivered. The Node server adds the 16-tool MCP surface, execution queue,
 approvals, stable element numbers, local `wait_for`, diffs, structured receipts, and
@@ -568,15 +578,15 @@ input guard, approvals, active decision provider, and last connected client.
 | Antigravity | `agy plugin install https://github.com/ossianravn/open-computer-use` again | `agy plugin uninstall open-cu` |
 | Gemini CLI | `gemini extensions update open-cu` | `gemini extensions uninstall open-cu` |
 | npx config | Picks up new versions when npm's cache refreshes | Remove the server entry |
-| `open-cu` command | `npm install -g github:ossianravn/open-computer-use` | `npm uninstall -g @ossianravn/open-cu` |
+| `open-cu` command | `npm install -g @ossianravn/open-cu` (or `github:ossianravn/open-computer-use`) | `npm uninstall -g @ossianravn/open-cu` |
 
 Removing the plugin leaves your settings and API keys in `~/.open-cu`. Delete that
 folder to remove them too.
 
 ## Compatibility and status
 
-**v0.2.2** has been installed from GitHub on Windows 11 in isolated profiles and verified
-over MCP across:
+**v0.3.0** targets Windows 10/11 (native and WSL2) and macOS 14+ (Apple silicon and Intel).
+GitHub plugin installs have been verified on Windows 11 in isolated profiles over MCP across:
 
 - Claude Code 2.1.288
 - Codex CLI 0.160.0
@@ -590,19 +600,23 @@ Test coverage spans:
 
 - **TypeScript unit & MCP contract suites (`npm test`)** — covering state, view rendering,
   policy hot-reload, helper generation isolation, local wait conditions, Gemini Decision 2
-  & Jev clients, structured selectors, runtime batching, validation, and the full 16-tool
-  MCP contract over an in-memory client/server transport.
+  & Jev clients, structured selectors, Set-of-Mark annotations, runtime batching,
+  validation, and the full 16-tool MCP contract over an in-memory client/server transport.
 - **Rust unit tests (`cargo test --manifest-path native/windows/Cargo.toml`)** — covering
-  Windows helper protocol v2, input guard, window enumeration, capture, and UIA helpers.
+  Windows helper protocol v2, Set-of-Mark screenshot annotation rendering, input guard,
+  window enumeration, capture, and UIA helpers.
 - **Live desktop E2E suites (`npm run test:e2e`)** — driving isolated WinForms (Windows)
   and AppKit (macOS) fixtures through a real MCP client, plus live runs in Calculator,
   Windows 11 Notepad and Chrome.
 - **Local benchmark runner (`npm run bench` / `open-cu bench`)** — measuring batch
-  latency, snapshot counts, helper calls, and response sizes in `--mock` or live fixture mode.
+  latency, snapshot counts, helper calls, Set-of-Mark screenshot overhead, and response
+  sizes in `--mock` or live fixture mode, with `--compare <baseline.json>` regression diffs.
 
-macOS ships an ad-hoc-signed universal `ocu-mac` binary (protocol v1; protocol v2 parity
-rebuild is pending on a Mac host). Native Linux desktop still has no helper (WSL2 uses
-the Windows helper). Full verification history and known gaps are in
+On macOS, `native/macos/Sources/` has full protocol v2 parity and Set-of-Mark screenshot
+annotation sources for `v0.3.0`; the committed ad-hoc-signed universal `ocu-mac` binary
+still comes from the prior protocol v1 Mac build, with universal binary rebuild and live
+E2E verification pending on a macOS 14+ contributor host. Native Linux desktop still has
+no helper (WSL2 uses the Windows helper). Full verification history and known gaps are in
 [docs/compatibility.md](docs/compatibility.md).
 
 The package follows [Agent Plugins 1.0](https://agent-plugins.org/specification), with
@@ -637,7 +651,7 @@ npm run validate
 | `npm test` | Run TypeScript unit and MCP contract test suites (no desktop needed). |
 | `cargo test --manifest-path native/windows/Cargo.toml` | Run Windows Rust helper unit tests. |
 | `npm run test:e2e` | Drive the host fixture (WinForms or AppKit) through a real MCP client. Set `OCU_E2E_JEV=1` to include Jev. |
-| `npm run bench` | Run the reproducible local benchmark scorecard (`--mock` for synthetic mode, `--json` for machine output). |
+| `npm run bench` | Run the reproducible local benchmark scorecard (`--mock` for synthetic mode, `--json` for machine output, `--compare <baseline.json>` for regression diffs). |
 | `npm run validate` | Verify manifest versions, Cargo/Swift sync, skill frontmatter, artifact freshness, and live host helper `ping` provenance. |
 | `node scripts/check-installed.mjs <cli.mjs>` | Connect to an installed copy over MCP and verify version, 16 tools, annotations, and `list_apps`. |
 | `node src/cli.ts <command>` | Run from source without building. |

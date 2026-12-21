@@ -36,6 +36,7 @@ export type ObservationReceipt = {
   scope?: "window" | "subtree";
   screenshotSource?: "window" | "screen";
   screenshotFallbackReason?: string;
+  annotatedCount?: number;
 };
 
 export type ActionReceipt = {

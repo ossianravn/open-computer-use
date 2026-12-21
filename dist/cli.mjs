@@ -11397,6 +11397,73 @@ function countInteractiveDescendants(node2) {
   }
   return count;
 }
+function intersectRect(a, b) {
+  const x1 = Math.max(a.x, b.x);
+  const y1 = Math.max(a.y, b.y);
+  const x2 = Math.min(a.x + a.width, b.x + b.width);
+  const y2 = Math.min(a.y + a.height, b.y + b.height);
+  const width = x2 - x1;
+  const height = y2 - y1;
+  return width > 0 && height > 0 ? { x: x1, y: y1, width, height } : void 0;
+}
+var ACTIONABLE_ANNOTATION_ACTIONS = /* @__PURE__ */ new Set([
+  "invoke",
+  "toggle",
+  "select",
+  "expand",
+  "collapse",
+  "setValue",
+  "scroll",
+  "defaultAction"
+]);
+function buildScreenshotAnnotations(state, view, region, maxAnnotations = 120) {
+  if (maxAnnotations <= 0) return [];
+  const winRect = state.window.rect;
+  const hasWinRect = winRect.width > 0 && winRect.height > 0;
+  let clipBounds;
+  if (region) {
+    if (region.width <= 0 || region.height <= 0) return [];
+    clipBounds = hasWinRect ? intersectRect(winRect, region) : region;
+    if (!clipBounds) return [];
+  } else if (hasWinRect) {
+    clipBounds = winRect;
+  }
+  const orderedNodes = [];
+  if (view) {
+    for (const line of view.lines) {
+      orderedNodes.push(line.node);
+      if (line.inline) {
+        for (const inlineNode of line.inline) orderedNodes.push(inlineNode);
+      }
+    }
+  } else {
+    for (const node2 of state.byIndex.values()) orderedNodes.push(node2);
+  }
+  const seen = /* @__PURE__ */ new Set();
+  const focused = [];
+  const enabled = [];
+  const disabled = [];
+  for (const node2 of orderedNodes) {
+    if (seen.has(node2.index)) continue;
+    seen.add(node2.index);
+    if (node2 === state.root || node2.role === "Window") continue;
+    if (node2.offscreen) continue;
+    if (node2.rect.width <= 0 || node2.rect.height <= 0) continue;
+    const actionable = isInteractiveNode(node2) || node2.actions.some((action) => ACTIONABLE_ANNOTATION_ACTIONS.has(action));
+    if (!actionable) continue;
+    const clipped = clipBounds ? intersectRect(node2.rect, clipBounds) : { ...node2.rect };
+    if (!clipped) continue;
+    const entry = {
+      index: node2.index,
+      rect: clipped,
+      role: node2.role
+    };
+    if (node2.focused) focused.push(entry);
+    else if (node2.enabled) enabled.push(entry);
+    else disabled.push(entry);
+  }
+  return [...focused, ...enabled, ...disabled].slice(0, maxAnnotations);
+}
 function hasLargeOpaqueSurface(state) {
   const winArea = state.window.rect.width * state.window.rect.height;
   if (winArea <= 0) return false;
@@ -12840,6 +12907,7 @@ ${fenced}`,
     return this.runSerialized("get_app_state", callOptions, async (ctx) => {
       const { state, resolved, restoreNote } = await this.open(args, ctx, { snapshot: false });
       const includeTree = args.include_tree ?? true;
+      const annotate = args.annotate === true && args.include_screenshot !== false;
       const lines = [];
       if (resolved.note) lines.push(resolved.note);
       if (restoreNote) lines.push(restoreNote);
@@ -12883,6 +12951,9 @@ ${fenced}`,
           )
         );
       } else {
+        if (annotate) {
+          view = state.root ? this.view(state) : await this.refresh(state, ctx, { includeOffscreen: args.include_offscreen ?? false });
+        }
         lines.push(windowHeader(state));
         lines.push("(Accessibility tree omitted because include_tree=false.)");
       }
@@ -12893,29 +12964,41 @@ ${fenced}`,
         );
       }
       const named = view ? view.lines.filter((line) => clean(line.node.name)).length : 0;
-      const wantShot = args.include_screenshot ?? (!includeTree ? true : this.config.screenshots === "always" ? true : this.config.screenshots === "never" ? false : named < 8 || hasLargeOpaqueSurface(state));
+      const wantShot = annotate || (args.include_screenshot ?? (!includeTree ? true : this.config.screenshots === "always" ? true : this.config.screenshots === "never" ? false : named < 8 || hasLargeOpaqueSurface(state)));
       const images = [];
       let screenshotSource;
       let screenshotFallbackReason;
+      let annotatedCount;
       if (wantShot) {
+        const annotations = annotate ? buildScreenshotAnnotations(state, view, args.region) : [];
         try {
           const shot = await ctx.trace.measure(
             "captureMs",
             () => this.callHelper(ctx, "screenshot", {
               hwnd: state.hwnd,
               maxEdge: this.config.screenshotMaxEdge,
-              ...args.region ? { region: args.region } : {}
+              ...args.region ? { region: args.region } : {},
+              ...annotations.length ? { annotations } : {}
             })
           );
           screenshotSource = shot.source;
           screenshotFallbackReason = shot.fallbackReason;
+          if (shot.annotatedCount && shot.annotatedCount > 0) {
+            annotatedCount = shot.annotatedCount;
+          }
+          const somTag = annotatedCount ? ` (Set-of-Mark: ${annotatedCount} numbered badges matching element_index)` : "";
           if (!args.region) {
             state.setScreenshot(++this.screenshotCounter, shot);
-            lines.push(`Screenshot: ${shot.width}\xD7${shot.height} px. Coordinates for click/scroll/drag are pixels in this image.`);
+            lines.push(
+              `Screenshot: ${shot.width}\xD7${shot.height} px${somTag}. Coordinates for click/scroll/drag are pixels in this image.`
+            );
           } else {
             lines.push(
-              `Screenshot (region ${args.region.x},${args.region.y} ${args.region.width}\xD7${args.region.height}): ${shot.width}\xD7${shot.height} px.`
+              `Screenshot (region ${args.region.x},${args.region.y} ${args.region.width}\xD7${args.region.height}): ${shot.width}\xD7${shot.height} px${somTag}.`
             );
+          }
+          if (annotate && annotations.length > 0 && !annotatedCount) {
+            lines.push("(Set-of-Mark annotations were not supported by the connected helper.)");
           }
           if (shot.source === "screen") {
             const reason = shot.fallbackReason ? ` (${shot.fallbackReason})` : "";
@@ -12937,7 +13020,8 @@ ${fenced}`,
       const observation = {
         ...observationOf(state),
         ...screenshotSource ? { screenshotSource } : {},
-        ...screenshotFallbackReason ? { screenshotFallbackReason } : {}
+        ...screenshotFallbackReason ? { screenshotFallbackReason } : {},
+        ...annotatedCount !== void 0 ? { annotatedCount } : {}
       };
       const receipt = {
         status: "ok",
@@ -43685,13 +43769,13 @@ var StdioServerTransport = class {
 };
 
 // src/server.ts
-var VERSION2 = "0.2.2";
+var VERSION2 = "0.3.0";
 function instructions(providerName) {
   return [
     "open-cu operates desktop apps on the user's computer through their accessibility tree, the way Codex Computer Use does.",
     "Workflow: list_apps \u2192 get_app_state(app) \u2192 act on element indices with click, set_value, type_text, press_key, scroll, perform_secondary_action, window_action, read_text or clipboard.",
     "Element indices stay valid while the element exists. Actions return only what changed; call get_app_state for the full view.",
-    "Prefer element_index, structured selector ({ role, name, automation_id, within }), or target over coordinates. Coordinates are pixels in the latest screenshot (get_app_state with include_screenshot=true).",
+    "Prefer element_index, structured selector ({ role, name, automation_id, within }), or target over coordinates. Coordinates are pixels in the latest screenshot (get_app_state with include_screenshot=true; add annotate=true for Set-of-Mark numbered element badges matching element_index on unlabeled toolbars or visual UIs).",
     "Use wait_for to wait locally for elements, values, text, focus, or window open/close instead of polling loops.",
     "Chain predictable steps into one perform_actions call; it skips unnecessary snapshots between independent field edits and returns a structured receipt.",
     providerName ? `\`target\` descriptions ("Save button") are resolved by ${providerName}, a fast judgment model: it acts only on a clear match and otherwise returns candidates. Add \`expect\` to have it check the outcome.` : '`target` descriptions ("Save button") are matched by name and act only on a clear match.',
@@ -43880,11 +43964,14 @@ function createServer(config2, options = {}) {
   );
   tool(
     "get_app_state",
-    "Read an app window: its accessibility tree as indexed lines (`<index> <role> (<states>) <name>, Value: \u2026`), the focused element, and a screenshot when asked for or when the tree is sparse or contains a large opaque canvas. Call this before acting on an app.",
+    "Read an app window: its accessibility tree as indexed lines (`<index> <role> (<states>) <name>, Value: \u2026`), the focused element, and a screenshot when asked for (or with annotate=true for Set-of-Mark numbered element badges) or when the tree is sparse or contains a large opaque canvas. Call this before acting on an app.",
     {
       app,
       window: windowId,
       include_screenshot: external_exports.boolean().optional().describe("Return a screenshot. Default: auto (sparse tree or opaque canvas, or true when include_tree=false)."),
+      annotate: external_exports.boolean().optional().describe(
+        "Draw Set-of-Mark numbered element badges (matching element_index) onto the screenshot for unlabeled icon toolbars and visual grounding. Implies include_screenshot=true unless explicitly false."
+      ),
       query: external_exports.string().optional().describe("Only show lines containing these words (plus their parents)."),
       include_offscreen: external_exports.boolean().optional().describe("Include elements scrolled out of view."),
       root_element_index: external_exports.union([external_exports.string(), external_exports.number()]).optional().describe("Optional stable element index to scope the observation to that subtree."),
@@ -44242,6 +44329,7 @@ var VALUE_FLAGS = /* @__PURE__ */ new Set([
   "resolution",
   "session",
   "out",
+  "compare",
   "runs",
   "settle-ms"
 ]);
@@ -44331,9 +44419,9 @@ var USAGE = `open-cu ${VERSION2}
 Usage:
   open-cu mcp [--gemini|--jev]                        Run the MCP server on stdio
   open-cu doctor [--json] [--gemini|--jev]            Check the helper, input guard, approvals and targeting
-  open-cu bench [--mock] [--json] [--out <file>]      Run executor benchmarks (mock or live WinForms fixture)
+  open-cu bench [--mock] [--json] [--out <file>] [--compare <baseline.json>]   Run executor benchmarks (mock or live WinForms fixture)
   open-cu apps [--installed]                          List running apps and their windows
-  open-cu state <app> [--window <id>] [--query <words>] [--screenshot <file.jpg>] [--offscreen] [--session <name>]
+  open-cu state <app> [--window <id>] [--query <words>] [--screenshot <file.jpg>] [--annotate] [--offscreen] [--session <name>]
   open-cu find <app> <description...> [--limit <n>] [--session <name>]
   open-cu call <tool> '<json args>' [--session <name>]   Run one tool, e.g. call click '{"app":"notepad","target":"File menu"}'
   open-cu call <tool> - [--session <name>]               Same, reading the JSON arguments from stdin
@@ -44515,13 +44603,17 @@ function runBenchCommand(options) {
   const pkgRoot = join6(dirname4(fileURLToPath2(import.meta.url)), "..");
   const benchScript = join6(pkgRoot, "scripts", "bench.mjs");
   if (!existsSync3(benchScript)) {
-    throw new Error(`Benchmark script not found at ${benchScript}.`);
+    throw new Error(
+      `Benchmark script not found at ${benchScript}. Run \`npm run bench\` from a source checkout of open-cu.`
+    );
   }
   const args = [benchScript];
   if (options.has("mock")) args.push("--mock");
   if (options.has("json")) args.push("--json");
   const out = options.get("out");
   if (typeof out === "string") args.push("--out", out);
+  const compare = options.get("compare");
+  if (typeof compare === "string") args.push("--compare", compare);
   const runs = options.get("runs");
   if (typeof runs === "string") args.push("--runs", runs);
   const settleMs = options.get("settle-ms");
@@ -44614,12 +44706,14 @@ async function main() {
       case "state": {
         const query = options.get("query");
         const screenshot = options.get("screenshot");
+        const annotate = options.has("annotate");
         print(
           await computer.getAppState({
             app: rest[0],
             ...windowArg,
             ...typeof query === "string" ? { query } : {},
-            ...screenshot ? { include_screenshot: true } : {},
+            ...screenshot || annotate ? { include_screenshot: true } : {},
+            ...annotate ? { annotate: true } : {},
             include_offscreen: options.has("offscreen")
           }),
           typeof screenshot === "string" ? screenshot : void 0

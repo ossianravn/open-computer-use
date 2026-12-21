@@ -90,6 +90,52 @@ matching `microsoft`) and selects `WslWindowsPlatform`:
 - WSL detection, `WSLENV` forwarding, and command resolution are unit-tested; live WSL2
   distro E2E execution has not yet been recorded on a WSL2 host.
 
+## v0.3.0 release update (21 December 2026)
+
+- **Windows Set-of-Mark screenshot renderer (`ocu-win.exe` v0.3.0):** added native
+  post-resize Set-of-Mark rendering (`screenshot_annotate` capability) in `capture.rs`
+  with role-colored 2 px bounding boxes, built-in 5×7 bitmap digits at 2× scale, and
+  badge overlap avoidance (zero new crate dependencies). Exposed via
+  `get_app_state(annotate: true)` and `open-cu state <app> --annotate`, returning
+  `annotatedCount` in text and `structuredContent.observation.annotatedCount` (degrading
+  cleanly on helpers without `screenshot_annotate`).
+- **macOS Swift protocol v2 parity & 5 bug fixes (`native/macos/Sources/`, pending Mac
+  contributor rebuild):** upgraded Swift sources to `0.3.0` protocol v2 parity
+  (`AXUIElementCopyMultipleAttributeValues` batching, bounded `AXChildren`, cached AX app
+  contexts, 16-worker `OperationRegistry`, `flock()` physical-input mutex, `UCKeyTranslate`
+  semantic shortcuts, `windowAction`, `clipboardGet`/`clipboardSet`, `region` crop +
+  Set-of-Mark `Capture.swift`) and fixed 5 audited bugs (non-finite JSON sanitization +
+  encode-error fallback, redundant child `AXRole` IPC, reusable `Overlay.swift` `NSPanel`s
+  + `OCU_OVERLAY_CAPTURE`, thread-safe CoreGraphics display metrics replacing
+  off-main-thread `NSScreen.screens`, and best-effort `restoreCursor` + virtual Return/Tab
+  keycodes). Universal `ocu-mac` binary rebuild (`npm run build:native`) and live E2E
+  verification remain pending on a macOS 14+ contributor host.
+- **Expanded benchmark scorecard (`open-cu bench --compare`):** added `version` +
+  `gitCommit` scorecard headers, `--compare <baseline.json>` regression delta columns,
+  mock Set-of-Mark and `window_action`/`read_text`/`clipboard` scenarios, and paired plain
+  vs. Set-of-Mark live screenshot overhead scenarios.
+- **Packaging & documentation:** bumped manifests, `package.json`, `package-lock.json`,
+  and native helpers to `0.3.0`; documented `@ossianravn/open-cu` on npm alongside GitHub
+  plugin installs; fixed `clipboard` tool docs to `action: "read" | "write"`; updated
+  `tests/unit/validate.test.ts` live helper ping check to read the version dynamically
+  from `package.json`.
+
+- **Verification & live benchmark (Windows 11 x64, `ocu-win.exe` v0.3.0, protocol v2, `sourceHash: "7a1c003bbd24e458"`, 9 capabilities including `screenshot_annotate`, Node 24.19.0, Rust 1.90.0):**
+  - `npm run check` (`tsc --noEmit`): passed (0 errors).
+  - `npm test`: **102/102** TypeScript unit & real-MCP contract tests passed (including Set-of-Mark annotations, region/tree scoping, legacy fallback, and dynamic live Windows helper ping).
+  - `cargo test --manifest-path native/windows/Cargo.toml`: **22/22** Rust unit tests passed (0 warnings, including 4 Set-of-Mark bitmap/outline/overlap tests).
+  - `OCU_E2E_GEMINI=1 npm run test:e2e`: **11/11** live Windows WinForms E2E tests passed (9 macOS cases skipped on Windows), including live `get_app_state(annotate: true)` Set-of-Mark verification (`128 ms`) and live `gemini-decision-2` `expect` verdict (`462 ms`).
+  - `OCU_MAC_REBUILD_PENDING=1 npm run validate`: passed (manifests, skill frontmatter, JS bundle, and live `ocu-win.exe` v0.3.0 `ping` + FNV-1a `sourceHash` verified; expected warning for pending macOS universal binary rebuild).
+  - `npm pack` (`@ossianravn/open-cu@0.3.0`, 1.3 MB tarball / 3.9 MB unpacked / 25 files) unpacked into a clean temp folder + `node scripts/check-installed.mjs`: passed (`open-cu 0.3.0`, 16 tools, calibrated annotations, `list_apps` ok, `doctor --json` verified). `agy plugin validate .` and `claude plugin validate .claude-plugin/marketplace.json` passed.
+  - `node scripts/bench.mjs --runs 3` (live Windows WinForms fixture, `settleMs: 200`):
+    - `live: get_app_state screenshot (plain)`: **135 ms p50** (1 snapshot, 3 helper calls, 37,954 bytes).
+    - `live: get_app_state screenshot (Set-of-Mark annotate)`: **133 ms p50** (1 snapshot, 3 helper calls, 65,703 bytes — negligible latency overhead).
+    - `live: smart batch form fill (4 fields + submit)`: **420 ms p50** (1 snapshot, 8 helper calls, 0 provider calls).
+    - `live: 5 separate clicks (index, diff)`: **1,543 ms p50** (5 snapshots, 20 helper calls).
+    - `live: 5-click batch (structured selector)`: **1,178 ms p50** (5 snapshots, 12 helper calls, 0 provider calls).
+    - `live: wait_for text_contains (immediate)`: **97 ms p50** (1 snapshot, 2 helper calls).
+  - `node scripts/bench.mjs --mock --runs 3` (`settleMs: 20`): 9/9 scenarios passed (`10-field smart batch` **32 ms p50**, 1 snapshot vs. `10 separate clicks` **317 ms p50**, 10 snapshots; `Set-of-Mark annotated screenshot (mock)` **5 ms p50**).
+
 ## macOS port (20 October 2026 — protocol v2 rebuild pending)
 
 Host: macOS 26.6 (25G72), Apple silicon, Node 24.15.0. The shipped `native/macos/bin/ocu-mac`

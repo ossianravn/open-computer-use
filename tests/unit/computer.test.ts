@@ -3,11 +3,11 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { Computer } from "../../src/computer.ts";
+import { buildScreenshotAnnotations, Computer } from "../../src/computer.ts";
 import { DEFAULT_CONFIG } from "../../src/config.ts";
 import type { DecisionClient, DecisionCallOptions, Verification } from "../../src/decisions.ts";
 import { ToolError } from "../../src/errors.ts";
-import type { HelperMethods, WindowInfo } from "../../src/protocol.ts";
+import type { HelperMethods, ScreenshotAnnotation, WindowInfo } from "../../src/protocol.ts";
 import type { ActionReceipt, BatchReceipt } from "../../src/runtime.ts";
 import { form, snapshot, windowInfo } from "./helpers.ts";
 
@@ -1161,4 +1161,214 @@ test("doctor({ json: true }) handles missing helperPath safely and emits full pr
   assert.equal(parsed.hostRuntime, "wsl");
   assert.equal(parsed.helper.protocolVersion, 2);
   assert.equal(parsed.helper.sourceHash, "abc123");
+});
+
+// ---------------------------------------------------------------- Set-of-Mark screenshot annotations
+
+test("get_app_state({ annotate: true }) sends interactive annotations, respects region & include_tree=false, and degrades on legacy helpers", async () => {
+  const win = windowInfo({ hwnd: 100, pid: 42, title: "Toolbar App", rect: { x: 0, y: 0, width: 800, height: 600 } });
+  let snapId = 0;
+  let legacyHelper = false;
+  const screenshotParams: HelperMethods["screenshot"]["params"][] = [];
+  let snapshotCount = 0;
+
+  const tree = () => ({
+    role: "Window",
+    name: "Toolbar App",
+    runtimeId: "1.0",
+    rect: { x: 0, y: 0, width: 800, height: 600 },
+    children: [
+      { role: "Text", name: "Static Heading", runtimeId: "1.txt", rect: { x: 10, y: 5, width: 200, height: 20 } },
+      {
+        role: "Edit",
+        name: "Search",
+        runtimeId: "1.edit",
+        rect: { x: 20, y: 40, width: 200, height: 28 },
+        actions: ["setValue"] as const,
+        focusable: true,
+        focused: true,
+      },
+      {
+        role: "Button",
+        name: "Partially Clipped",
+        runtimeId: "1.btn.clip",
+        rect: { x: 350, y: 40, width: 100, height: 30 },
+        actions: ["invoke"] as const,
+      },
+      {
+        role: "Button",
+        name: "Far Right",
+        runtimeId: "1.btn.far",
+        rect: { x: 680, y: 520, width: 90, height: 30 },
+        actions: ["invoke"] as const,
+      },
+      {
+        role: "Button",
+        name: "Offscreen Btn",
+        runtimeId: "1.btn.off",
+        rect: { x: 50, y: 50, width: 60, height: 20 },
+        offscreen: true,
+        actions: ["invoke"] as const,
+      },
+      {
+        role: "Button",
+        name: "Zero Size",
+        runtimeId: "1.btn.zero",
+        rect: { x: 50, y: 80, width: 0, height: 20 },
+        actions: ["invoke"] as const,
+      },
+    ],
+  });
+
+  const makeComputer = () => {
+    const helper = {
+      close() {},
+      async call<M extends keyof HelperMethods>(method: M, params: HelperMethods[M]["params"]): Promise<HelperMethods[M]["result"]> {
+        switch (method) {
+          case "listWindows":
+            return [win] as HelperMethods[M]["result"];
+          case "snapshot":
+            snapshotCount += 1;
+            return snapshot(tree() as never, ++snapId, win) as HelperMethods[M]["result"];
+          case "screenshot": {
+            const p = params as HelperMethods["screenshot"]["params"];
+            screenshotParams.push(p);
+            const count = p.annotations?.length ?? 0;
+            return {
+              data: "AA==",
+              mimeType: "image/jpeg",
+              width: 800,
+              height: 600,
+              scale: 1,
+              origin: p.region ?? win.rect,
+              source: "window",
+              ...(!legacyHelper && count > 0 ? { annotatedCount: count } : {}),
+            } as HelperMethods[M]["result"];
+          }
+          default:
+            throw new Error(`Unexpected: ${method}`);
+        }
+      },
+    };
+    return new Computer({
+      config: { ...structuredClone(DEFAULT_CONFIG), settleMs: 1, overlay: false, screenshots: "never" },
+      platform: { name: "windows", helperPath: "", helper, installedApps: async () => [], launch: async () => undefined, close() {} },
+    });
+  };
+
+  // 1. annotate=true implies include_screenshot=true (even when config.screenshots="never"),
+  //    filters out Window, static Text, offscreen, and zero-area controls, and puts focused first.
+  const c1 = makeComputer();
+  const full = await c1.getAppState({ app: "fixture", annotate: true });
+  assert.equal(full.isError, undefined);
+  assert.equal(full.images?.length, 1);
+  assert.match(full.text, /Screenshot: 800×600 px \(Set-of-Mark: 3 numbered badges matching element_index\)\./);
+  assert.equal((full.structured as ActionReceipt).observation?.annotatedCount, 3);
+  const fullAnns = screenshotParams.at(-1)?.annotations ?? [];
+  assert.equal(fullAnns.length, 3);
+  assert.equal(fullAnns[0]?.role, "Edit"); // focused control prioritized first
+  assert.deepEqual(
+    fullAnns.map((a: ScreenshotAnnotation) => a.role),
+    ["Edit", "Button", "Button"],
+  );
+  for (const a of fullAnns) {
+    assert.ok(Number.isInteger(a.index));
+    assert.ok(a.rect.width > 0 && a.rect.height > 0);
+  }
+
+  // 2. region filter excludes Far Right and clips Partially Clipped to region bounds.
+  const region = { x: 0, y: 0, width: 400, height: 300 };
+  const regional = await c1.getAppState({ app: "fixture", annotate: true, region });
+  assert.equal(regional.images?.length, 1);
+  assert.match(regional.text, /Screenshot \(region 0,0 400×300\): 800×600 px \(Set-of-Mark: 2 numbered badges matching element_index\)\./);
+  assert.equal((regional.structured as ActionReceipt).observation?.annotatedCount, 2);
+  const regionAnns = screenshotParams.at(-1)?.annotations ?? [];
+  assert.equal(regionAnns.length, 2);
+  assert.deepEqual(regionAnns[1]?.rect, { x: 350, y: 40, width: 50, height: 30 });
+
+  // 3. include_tree=false on a fresh Computer still snapshots once so badges can be drawn.
+  snapshotCount = 0;
+  const c2 = makeComputer();
+  const shotOnly = await c2.getAppState({ app: "fixture", include_tree: false, annotate: true });
+  assert.equal(snapshotCount, 1);
+  assert.equal(shotOnly.images?.length, 1);
+  assert.match(shotOnly.text, /Accessibility tree omitted because include_tree=false/);
+  assert.equal((shotOnly.structured as ActionReceipt).observation?.annotatedCount, 3);
+
+  // 4. annotate=true with explicit include_screenshot=false skips screenshot & extra snapshot.
+  snapshotCount = 0;
+  const prevShots = screenshotParams.length;
+  const c3 = makeComputer();
+  const noShot = await c3.getAppState({ app: "fixture", include_tree: false, include_screenshot: false, annotate: true });
+  assert.equal(snapshotCount, 0);
+  assert.equal(screenshotParams.length, prevShots);
+  assert.equal(noShot.images?.length, 0);
+
+  // 5. Legacy helper returning no annotatedCount degrades cleanly without erroring.
+  legacyHelper = true;
+  const degraded = await c1.getAppState({ app: "fixture", annotate: true });
+  assert.equal(degraded.isError, undefined);
+  assert.equal(degraded.images?.length, 1);
+  assert.match(degraded.text, /Screenshot: 800×600 px\. Coordinates/);
+  assert.match(degraded.text, /\(Set-of-Mark annotations were not supported by the connected helper\.\)/);
+  assert.equal((degraded.structured as ActionReceipt).observation?.annotatedCount, undefined);
+});
+
+test("buildScreenshotAnnotations caps at maxAnnotations while prioritizing focused controls", async () => {
+  const win = windowInfo({ hwnd: 100, pid: 42, title: "Dense Grid", rect: { x: 0, y: 0, width: 1200, height: 900 } });
+  const denseTree = {
+    role: "Window",
+    name: "Dense Grid",
+    runtimeId: "1.0",
+    rect: { x: 0, y: 0, width: 1200, height: 900 },
+    children: Array.from({ length: 140 }, (_, i) => ({
+      role: "Button",
+      name: `Btn ${i}`,
+      runtimeId: `1.btn.${i}`,
+      rect: { x: (i % 20) * 50, y: Math.floor(i / 20) * 40, width: 45, height: 30 },
+      actions: ["invoke"] as const,
+      focused: i === 135,
+    })),
+  };
+
+  let sentAnnotations: ScreenshotAnnotation[] | undefined;
+  let snapId = 0;
+  const helper = {
+    close() {},
+    async call<M extends keyof HelperMethods>(method: M, params: HelperMethods[M]["params"]): Promise<HelperMethods[M]["result"]> {
+      switch (method) {
+        case "listWindows":
+          return [win] as HelperMethods[M]["result"];
+        case "snapshot":
+          return snapshot(denseTree as never, ++snapId, win) as HelperMethods[M]["result"];
+        case "screenshot": {
+          sentAnnotations = (params as HelperMethods["screenshot"]["params"]).annotations;
+          return {
+            data: "AA==",
+            mimeType: "image/jpeg",
+            width: 1200,
+            height: 900,
+            scale: 1,
+            origin: win.rect,
+            source: "window",
+            annotatedCount: sentAnnotations?.length ?? 0,
+          } as HelperMethods[M]["result"];
+        }
+        default:
+          throw new Error(`Unexpected: ${method}`);
+      }
+    },
+  };
+
+  const computer = new Computer({
+    config: { ...structuredClone(DEFAULT_CONFIG), settleMs: 1, overlay: false },
+    platform: { name: "windows", helperPath: "", helper, installedApps: async () => [], launch: async () => undefined, close() {} },
+  });
+
+  const out = await computer.getAppState({ app: "fixture", annotate: true });
+  const focusedIdx = Number(out.text.match(/(\d+) button \(focused\) Btn 135/)?.[1]);
+  assert.ok(Number.isInteger(focusedIdx));
+  assert.equal(sentAnnotations?.length, 120);
+  assert.equal(sentAnnotations?.[0]?.index, focusedIdx);
+  assert.equal(typeof buildScreenshotAnnotations, "function");
 });

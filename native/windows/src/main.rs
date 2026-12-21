@@ -35,6 +35,7 @@ const CAPABILITIES: &[&str] = &[
     "operation_registry",
     "scoped_snapshot",
     "screenshot_region",
+    "screenshot_annotate",
     "physical_input_mutex",
     "process_start_time",
     "window_action",

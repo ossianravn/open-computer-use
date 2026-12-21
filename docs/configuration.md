@@ -22,7 +22,8 @@ The `open-cu` CLI changes the common settings for you:
 | `open-cu jev status` | Show where the TypeSafe key comes from and check it. |
 | `open-cu config` | Print the config file path and effective settings. |
 | `open-cu doctor [--json] [--gemini\|--jev]` | Check the helper (version, protocol v2, source hash, capabilities), input guard, permissions, overlay, approvals, targeting provider health, and last connected client. Pass `--json` for machine-readable output. |
-| `open-cu bench [--mock] [--json] [--out <file>]` | Run the reproducible local benchmark suite (`--mock` for synthetic no-desktop benchmarks). |
+| `open-cu state <app> [--window <id>] [--query <words>] [--screenshot <file>] [--annotate] [--offscreen] [--session <name>]` | Read a window's accessibility tree from the CLI; pass `--annotate` (implies screenshot) to draw Set-of-Mark numbered badges matching `element_index` onto the screenshot. |
+| `open-cu bench [--mock] [--json] [--out <file>] [--compare <baseline.json>]` | Run the reproducible local benchmark scorecard (`--mock` for synthetic no-desktop benchmarks, `--compare` to diff latency and snapshot counts against a saved `--json` baseline). |
 
 ## Settings
 

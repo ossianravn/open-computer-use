@@ -35,6 +35,7 @@ import type {
   PingResult,
   RawSnapshot,
   Rect,
+  ScreenshotAnnotation,
   TextVerificationState,
   WindowActionKind,
   WindowInfo,
@@ -112,6 +113,7 @@ export type DragArgs = AppArgs & OutcomeArgs & { from_x: number; from_y: number;
 export type SecondaryArgs = ElementArgs & OutcomeArgs & { action: string };
 export type StateArgs = AppArgs & {
   include_screenshot?: boolean | undefined;
+  annotate?: boolean | undefined;
   query?: string | undefined;
   include_offscreen?: boolean | undefined;
   root_element_index?: string | number | undefined;
@@ -271,6 +273,94 @@ function countInteractiveDescendants(node: StateNode): number {
     for (const child of current.children) stack.push(child);
   }
   return count;
+}
+
+function intersectRect(a: Rect, b: Rect): Rect | undefined {
+  const x1 = Math.max(a.x, b.x);
+  const y1 = Math.max(a.y, b.y);
+  const x2 = Math.min(a.x + a.width, b.x + b.width);
+  const y2 = Math.min(a.y + a.height, b.y + b.height);
+  const width = x2 - x1;
+  const height = y2 - y1;
+  return width > 0 && height > 0 ? { x: x1, y: y1, width, height } : undefined;
+}
+
+const ACTIONABLE_ANNOTATION_ACTIONS = new Set([
+  "invoke",
+  "toggle",
+  "select",
+  "expand",
+  "collapse",
+  "setValue",
+  "scroll",
+  "defaultAction",
+]);
+
+/**
+ * Select on-screen, positive-area interactive elements for Set-of-Mark screenshot badges,
+ * clipped/filtered to `region` if provided and capped at `maxAnnotations` (prioritizing
+ * focused + enabled interactive controls in view order).
+ */
+export function buildScreenshotAnnotations(
+  state: WindowState,
+  view: View | undefined,
+  region?: Rect,
+  maxAnnotations = 120,
+): ScreenshotAnnotation[] {
+  if (maxAnnotations <= 0) return [];
+
+  const winRect = state.window.rect;
+  const hasWinRect = winRect.width > 0 && winRect.height > 0;
+  let clipBounds: Rect | undefined;
+  if (region) {
+    if (region.width <= 0 || region.height <= 0) return [];
+    clipBounds = hasWinRect ? intersectRect(winRect, region) : region;
+    if (!clipBounds) return [];
+  } else if (hasWinRect) {
+    clipBounds = winRect;
+  }
+
+  const orderedNodes: StateNode[] = [];
+  if (view) {
+    for (const line of view.lines) {
+      orderedNodes.push(line.node);
+      if (line.inline) {
+        for (const inlineNode of line.inline) orderedNodes.push(inlineNode);
+      }
+    }
+  } else {
+    for (const node of state.byIndex.values()) orderedNodes.push(node);
+  }
+
+  const seen = new Set<number>();
+  const focused: ScreenshotAnnotation[] = [];
+  const enabled: ScreenshotAnnotation[] = [];
+  const disabled: ScreenshotAnnotation[] = [];
+
+  for (const node of orderedNodes) {
+    if (seen.has(node.index)) continue;
+    seen.add(node.index);
+    if (node === state.root || node.role === "Window") continue;
+    if (node.offscreen) continue;
+    if (node.rect.width <= 0 || node.rect.height <= 0) continue;
+    const actionable =
+      isInteractiveNode(node) || node.actions.some((action) => ACTIONABLE_ANNOTATION_ACTIONS.has(action));
+    if (!actionable) continue;
+
+    const clipped = clipBounds ? intersectRect(node.rect, clipBounds) : { ...node.rect };
+    if (!clipped) continue;
+
+    const entry: ScreenshotAnnotation = {
+      index: node.index,
+      rect: clipped,
+      role: node.role,
+    };
+    if (node.focused) focused.push(entry);
+    else if (node.enabled) enabled.push(entry);
+    else disabled.push(entry);
+  }
+
+  return [...focused, ...enabled, ...disabled].slice(0, maxAnnotations);
 }
 
 function hasLargeOpaqueSurface(state: WindowState): boolean {
@@ -2012,6 +2102,7 @@ export class Computer {
     return this.runSerialized("get_app_state", callOptions, async (ctx) => {
       const { state, resolved, restoreNote } = await this.open(args, ctx, { snapshot: false });
       const includeTree = args.include_tree ?? true;
+      const annotate = args.annotate === true && args.include_screenshot !== false;
       const lines: string[] = [];
       if (resolved.note) lines.push(resolved.note);
       if (restoreNote) lines.push(restoreNote);
@@ -2061,6 +2152,11 @@ export class Computer {
           ),
         );
       } else {
+        if (annotate) {
+          view = state.root
+            ? this.view(state)
+            : await this.refresh(state, ctx, { includeOffscreen: args.include_offscreen ?? false });
+        }
         lines.push(windowHeader(state));
         lines.push("(Accessibility tree omitted because include_tree=false.)");
       }
@@ -2074,35 +2170,50 @@ export class Computer {
 
       const named = view ? view.lines.filter((line) => clean(line.node.name)).length : 0;
       const wantShot =
-        args.include_screenshot ??
-        (!includeTree
-          ? true
-          : this.config.screenshots === "always"
+        annotate ||
+        (args.include_screenshot ??
+          (!includeTree
             ? true
-            : this.config.screenshots === "never"
-              ? false
-              : named < 8 || hasLargeOpaqueSurface(state));
+            : this.config.screenshots === "always"
+              ? true
+              : this.config.screenshots === "never"
+                ? false
+                : named < 8 || hasLargeOpaqueSurface(state)));
       const images: ToolOutput["images"] = [];
       let screenshotSource: "window" | "screen" | undefined;
       let screenshotFallbackReason: string | undefined;
+      let annotatedCount: number | undefined;
       if (wantShot) {
+        const annotations = annotate ? buildScreenshotAnnotations(state, view, args.region) : [];
         try {
           const shot = await ctx.trace.measure("captureMs", () =>
             this.callHelper(ctx, "screenshot", {
               hwnd: state.hwnd,
               maxEdge: this.config.screenshotMaxEdge,
               ...(args.region ? { region: args.region } : {}),
+              ...(annotations.length ? { annotations } : {}),
             }),
           );
           screenshotSource = shot.source;
           screenshotFallbackReason = shot.fallbackReason;
+          if (shot.annotatedCount && shot.annotatedCount > 0) {
+            annotatedCount = shot.annotatedCount;
+          }
+          const somTag = annotatedCount
+            ? ` (Set-of-Mark: ${annotatedCount} numbered badges matching element_index)`
+            : "";
           if (!args.region) {
             state.setScreenshot(++this.screenshotCounter, shot);
-            lines.push(`Screenshot: ${shot.width}×${shot.height} px. Coordinates for click/scroll/drag are pixels in this image.`);
+            lines.push(
+              `Screenshot: ${shot.width}×${shot.height} px${somTag}. Coordinates for click/scroll/drag are pixels in this image.`,
+            );
           } else {
             lines.push(
-              `Screenshot (region ${args.region.x},${args.region.y} ${args.region.width}×${args.region.height}): ${shot.width}×${shot.height} px.`,
+              `Screenshot (region ${args.region.x},${args.region.y} ${args.region.width}×${args.region.height}): ${shot.width}×${shot.height} px${somTag}.`,
             );
+          }
+          if (annotate && annotations.length > 0 && !annotatedCount) {
+            lines.push("(Set-of-Mark annotations were not supported by the connected helper.)");
           }
           if (shot.source === "screen") {
             const reason = shot.fallbackReason ? ` (${shot.fallbackReason})` : "";
@@ -2126,6 +2237,7 @@ export class Computer {
         ...observationOf(state),
         ...(screenshotSource ? { screenshotSource } : {}),
         ...(screenshotFallbackReason ? { screenshotFallbackReason } : {}),
+        ...(annotatedCount !== undefined ? { annotatedCount } : {}),
       };
       const receipt: ActionReceipt = {
         status: "ok",

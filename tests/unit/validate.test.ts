@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -25,7 +25,7 @@ function createFixture(version = "0.2.2"): Fixture {
   const validate = (env?: NodeJS.ProcessEnv) =>
     spawnSync(process.execPath, [join(root, "scripts/validate.mjs")], {
       encoding: "utf8",
-      env: { ...process.env, OCU_SKIP_HELPER_PING: "1", ...env },
+      env: { ...process.env, OCU_SKIP_HELPER_PING: "1", OCU_MAC_REBUILD_PENDING: "", ...env },
     });
   const old = new Date("2020-01-01");
   const newer = new Date("2020-01-02");
@@ -151,7 +151,8 @@ test("OCU_MAC_REBUILD_PENDING=1 allows stale ocu-mac binary on non-macOS but sti
 
 test("live Windows helper ping verifies version, protocolVersion >= 2, and FNV-1a sourceHash", { skip: process.platform !== "win32" }, () => {
   const repoRoot = join(import.meta.dirname, "../..");
-  const fixture = createFixture("0.2.2");
+  const repoVersion = (JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8")) as { version: string }).version;
+  const fixture = createFixture(repoVersion);
   try {
     // Copy the real Windows sources and rebuilt binary so live ping + FNV-1a sourceHash match end-to-end.
     copyFileSync(join(repoRoot, "native/windows/Cargo.toml"), join(fixture.root, "native/windows/Cargo.toml"));

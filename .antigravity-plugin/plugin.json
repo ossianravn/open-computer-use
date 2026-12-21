@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "open-cu",
   "displayName": "Open Computer Use",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "author": { "name": "ossianravn", "url": "https://github.com/ossianravn" },
   "description": "Operate Windows, macOS, and WSL2 desktop apps from your agent through their accessibility tree, with optional Gemini Decision 2 or TypeSafe Jev targeting.",
   "homepage": "https://github.com/ossianravn/open-computer-use",
